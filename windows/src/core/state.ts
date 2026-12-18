@@ -6,7 +6,18 @@ import {
   DEFAULT_MAIN_PILL, HOST_OS, availablePills, orderPills, pillDefinition, sanitizeDeclared,
   toggleDeclared, type HostOs, type PillDefinition,
 } from "./pills";
-import type { CodexPlanUsage, PlanUsage } from "./plan";
+import type { AntigravityPlanUsage, CodexPlanUsage, PlanUsage } from "./plan";
+import type { ClipboardEntry } from "./clipboard";
+import type { CaptureItem, RecorderStatus } from "./capture";
+import type {
+  BluetoothDeviceInfo,
+  FocusSnapshot,
+  NotchBanner,
+  PrivacyIndicators,
+  ToastListenerStatus,
+  WeatherInfo,
+  WinNotificationItem,
+} from "./focus";
 import type { ProviderId } from "./providers";
 import type { FileDiff } from "./diff";
 import type { Bindings } from "./shortcuts";
@@ -145,6 +156,8 @@ export interface Settings {
    * Same raw values as the Mac's "mochiOutfit"; read it through parseOutfit.
    */
   mochiOutfit: string;
+  /** Animated character shown in the island and on the desktop ("mochi" | "visor"). */
+  botCharacter?: BotCharacter;
   /**
    * A colour of the user's own for a pill's Mochi, by pill ID ("#RRGGBB").
    * Empty means the catalog's colours; read it through core/pill-colors.ts.
@@ -172,7 +185,165 @@ export interface Settings {
     onDesktop: boolean;
     spot: { x: number; y: number; space: string } | null;
   };
+  /** Settings → Agents → Default terminal CLI. */
+  defaultTerminalAgent: string;
+  /** Custom CLI command when `defaultTerminalAgent === "custom"`. */
+  customTerminalCommand: string;
+  /** Optional arguments for the custom CLI. */
+  customTerminalArgs: string;
+  /** Show the Antigravity plan pill (5 h / weekly limits from `agy --print /usage`). */
+  showAntigravityPlanInNotch: boolean;
+  /** Show the compact System Stats strip inside the Home view. */
+  showSystemStatsInHome: boolean;
+  /** Let Mochi react to CPU, RAM, battery and work streak (Machine Vitals). */
+  showMachineVitals: boolean;
+  /** Settings → Music: universal SMTC, scroll-to-volume, visualizer style, live lyrics. */
+  music: MusicSettings;
+  /** Settings → Clipboard: daily clipboard history + ClipKeeper retention. */
+  clipboard: ClipboardSettings;
+  /** Settings → Notifications: toast banners, Bluetooth connect banner, privacy LEDs. */
+  bell: BellSettings;
+  /** Settings → Focus: Coucoudoro Pomodoro work/break intervals. */
+  focus: FocusSettings;
+  /** Settings → Weather: city, auto-location and unit. */
+  weather: WeatherSettings;
+  /** Settings → Capture: save folder, 30-day retention, clipboard copy, ffmpeg path. */
+  capture: CaptureSettings;
+  /** Settings → General → Terminal theme (ASCII Mochi + crisp monochrome edges). */
+  terminalTheme: boolean;
+  /** Optional dedicated Voice provider/model (empty = follow Chat). */
+  voiceProvider?: string;
+  voiceModel?: string;
+  /** Optional dedicated Computer & MCP provider/model (empty = follow Chat). */
+  controlProvider?: string;
+  controlModel?: string;
+  /** Settings → Computer Control: DeskDive-style gated UI Automation, capture & input. */
+  desktopControl: DesktopControlSettings;
 }
+
+export interface DesktopControlSettings {
+  enabled: boolean;
+  mode: "auto" | "balanced" | "strict";
+  excludeCoucouWindows: boolean;
+  maxSteps: number;
+}
+
+export const DEFAULT_DESKTOP_CONTROL_SETTINGS: DesktopControlSettings = {
+  enabled: false,
+  mode: "balanced",
+  excludeCoucouWindows: true,
+  maxSteps: 12,
+};
+
+export interface CaptureSettings {
+  enabled: boolean;
+  copyToClipboard: boolean;
+  retentionDays: number;
+  saveFolder: string;
+  recordSystemAudio: boolean;
+  recordMic: boolean;
+  ffmpegPath: string;
+}
+
+export const DEFAULT_CAPTURE_SETTINGS: CaptureSettings = {
+  enabled: true,
+  copyToClipboard: true,
+  retentionDays: 30,
+  saveFolder: "",
+  recordSystemAudio: false,
+  recordMic: false,
+  ffmpegPath: "",
+};
+
+export interface BellSettings {
+  enabled: boolean;
+  toastBannersEnabled: boolean;
+  bluetoothBannerEnabled: boolean;
+  showPrivacyIndicators: boolean;
+}
+
+export const DEFAULT_BELL_SETTINGS: BellSettings = {
+  enabled: true,
+  toastBannersEnabled: true,
+  bluetoothBannerEnabled: true,
+  showPrivacyIndicators: true,
+};
+
+export interface FocusSettings {
+  workMinutes: number;
+  shortBreakMinutes: number;
+  longBreakMinutes: number;
+  roundsBeforeLongBreak: number;
+  autoStartBreaks: boolean;
+  showCompactTimer: boolean;
+}
+
+export const DEFAULT_FOCUS_SETTINGS: FocusSettings = {
+  workMinutes: 25,
+  shortBreakMinutes: 5,
+  longBreakMinutes: 15,
+  roundsBeforeLongBreak: 4,
+  autoStartBreaks: true,
+  showCompactTimer: true,
+};
+
+export interface WeatherSettings {
+  enabled: boolean;
+  autoLocate: boolean;
+  city: string;
+  unit: "c" | "f";
+}
+
+export const DEFAULT_WEATHER_SETTINGS: WeatherSettings = {
+  enabled: false,
+  autoLocate: false,
+  city: "",
+  unit: "c",
+};
+
+export interface ClipboardSettings {
+  enabled: boolean;
+  retentionDays: number;
+  maxItems: number;
+  pasteOnEnter: boolean;
+}
+
+export const DEFAULT_CLIPBOARD_SETTINGS: ClipboardSettings = {
+  enabled: false,
+  retentionDays: 30,
+  maxItems: 200,
+  pasteOnEnter: false,
+};
+
+export type ArtworkStyle = "static" | "string" | "aurora" | "spectrum";
+export type BotCharacter = "mochi" | "visor";
+
+export function normalizeArtworkStyle(style?: string): ArtworkStyle {
+  if (style === "static" || style === "string" || style === "aurora" || style === "spectrum") {
+    return style;
+  }
+  return "aurora";
+}
+
+export interface MusicSettings {
+  enabled: boolean;
+  universalSmtc: boolean;
+  scrollVolumeEnabled: boolean;
+  scrollVolumeStep: number;
+  artworkStyle: ArtworkStyle;
+  liveLyricsEnabled: boolean;
+  wordByWordLyricsEnabled: boolean;
+}
+
+export const DEFAULT_MUSIC_SETTINGS: MusicSettings = {
+  enabled: true,
+  universalSmtc: true,
+  scrollVolumeEnabled: true,
+  scrollVolumeStep: 2,
+  artworkStyle: "aurora",
+  liveLyricsEnabled: false,
+  wordByWordLyricsEnabled: true,
+};
 
 export const DEFAULT_SETTINGS: Settings = {
   soundEnabled: true,
@@ -203,8 +374,27 @@ export const DEFAULT_SETTINGS: Settings = {
   customUrl: "",
   shortcuts: {},
   mochiOutfit: DEFAULT_OUTFIT,
+  botCharacter: "mochi",
   pillColors: {},
   language: "",
+  defaultTerminalAgent: "claude",
+  customTerminalCommand: "",
+  customTerminalArgs: "",
+  showAntigravityPlanInNotch: false,
+  showSystemStatsInHome: true,
+  showMachineVitals: true,
+  music: { ...DEFAULT_MUSIC_SETTINGS },
+  clipboard: { ...DEFAULT_CLIPBOARD_SETTINGS },
+  bell: { ...DEFAULT_BELL_SETTINGS },
+  focus: { ...DEFAULT_FOCUS_SETTINGS },
+  weather: { ...DEFAULT_WEATHER_SETTINGS },
+  capture: { ...DEFAULT_CAPTURE_SETTINGS },
+  terminalTheme: false,
+  voiceProvider: "",
+  voiceModel: "",
+  controlProvider: "",
+  controlModel: "",
+  desktopControl: { ...DEFAULT_DESKTOP_CONTROL_SETTINGS },
 };
 
 type Listener = () => void;
@@ -254,10 +444,69 @@ class AppState {
   planUsage: PlanUsage | null = null;
   /** Codex's limits, from `codex app-server` (null until it has answered). */
   codexPlanUsage: CodexPlanUsage | null = null;
+  /** Antigravity's limits, from `agy --print /usage` (null until it has answered). */
+  antigravityPlanUsage: AntigravityPlanUsage | null = null;
   /** A plan card is open in place of the overview's left card. */
   showingPlanDetail = false;
-  /** Which one: the Codex card rather than Claude's. */
-  planDetailIsCodex = false;
+  /** Which plan card is open ("claude" | "codex" | "antigravity"). */
+  planDetailKind: "claude" | "codex" | "antigravity" = "claude";
+  get planDetailIsCodex(): boolean {
+    return this.planDetailKind === "codex";
+  }
+  set planDetailIsCodex(v: boolean) {
+    this.planDetailKind = v ? "codex" : "claude";
+  }
+  /** Live system telemetry emitted while Home is visible. */
+  systemStats: {
+    cpuPercent: number;
+    memoryUsedGb: number;
+    memoryTotalGb: number;
+    memoryPercent: number;
+    netDownBps: number;
+    netUpBps: number;
+    disks: { mount: string; name: string; freeGb: number; totalGb: number; usedPercent: number }[];
+    battery: { present: boolean; percent: number; isCharging: boolean; remainingMinutes: number | null } | null;
+    uptimeSeconds: number;
+    userIdleSeconds: number;
+  } | null = null;
+  /** WASAPI loopback FFT frequency bands (0..1) while Music visualizer is visible. */
+  musicBands: number[] = [];
+  /** Brief volume HUD readout shown on scroll-to-volume. */
+  volumeHud: { percent: number; until: number } | null = null;
+  /** Cached clipboard history items for the Clipboard notch tab. */
+  clipboardEntries: ClipboardEntry[] = [];
+  /** Coucoudoro focus timer + stopwatch + tasks. */
+  focusSnapshot: FocusSnapshot | null = null;
+  /** Known Bluetooth audio/peripheral devices with live battery %. */
+  bluetoothDevices: BluetoothDeviceInfo[] = [];
+  /** Recent Windows toast notifications (when permitted). */
+  winNotifications: WinNotificationItem[] = [];
+  toastListenerStatus: ToastListenerStatus = { available: false, accessStatus: "unspecified", reason: null };
+  /** Weather card cache from Open-Meteo. */
+  weatherInfo: WeatherInfo | null = null;
+  /** Current display brightness (0..100) if supported. */
+  brightnessPercent: number | null = null;
+  /** Live Camera / Microphone / Location Registry activity. */
+  privacyIndicators: PrivacyIndicators = {
+    cameraActive: false,
+    micActive: false,
+    locationActive: false,
+    cameraApps: [],
+    micApps: [],
+    locationApps: [],
+  };
+  /** Transient banner currently displayed on the notch/pill. */
+  notchBanner: NotchBanner | null = null;
+  /** 30-day capture history items + latest capture card + active screen recorder status. */
+  captureItems: CaptureItem[] = [];
+  lastCapture: CaptureItem | null = null;
+  recorderStatus: RecorderStatus = {
+    recording: false,
+    elapsedSeconds: 0,
+    ffmpegFound: true,
+    outputPath: null,
+    error: null,
+  };
   /** Per-pill file diffs, in order of reception. Steps carry their ids. */
   sessionDiffs = new Map<string, FileDiff[]>();
   private sessionDiffTimers = new Map<string, number>();

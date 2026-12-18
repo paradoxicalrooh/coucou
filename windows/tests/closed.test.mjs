@@ -37,6 +37,12 @@ test("Claude's usage with its colour, the time while there are no numbers yet", 
   const shown = closedContent("claude", input({ planUsage }));
   assert.equal(shown.text, "Claude 48%");
   assert.equal(shown.dot, "#22C55E");
+
+  const agyShown = closedContent("antigravity", input({
+    antigravityUsage: { sevenDay: { usedPct: 75, resetsAt: NOW.getTime() + 86_400_000 }, updatedAt: NOW.getTime() },
+  }));
+  assert.equal(agyShown.text, "Agy 75%");
+  assert.equal(agyShown.dot, "#F59E0B");
 });
 
 test("what plays, with its note; the time when nothing plays", () => {

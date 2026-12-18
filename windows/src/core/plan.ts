@@ -31,6 +31,18 @@ export interface CodexPlanUsage extends PlanUsage {
   planType?: string;
 }
 
+export interface AntigravityPlanWindow extends PlanWindow {
+  group: string;
+  remainingPct: number;
+  resetText: string;
+}
+
+export interface AntigravityPlanUsage extends PlanUsage {
+  fiveHour?: AntigravityPlanWindow;
+  sevenDay?: AntigravityPlanWindow;
+  groups: string[];
+}
+
 import { dayMonth, t, weekdayShort } from "../i18n/i18n";
 
 const DAY_MS = 86_400_000;
@@ -39,10 +51,13 @@ const DAY_MS = 86_400_000;
 export const PLAN_TEXT = {
   get claudeTitle() { return t("Claude plan"); },
   get codexTitle() { return t("Codex plan"); },
+  get antigravityTitle() { return t("Antigravity plan"); },
   get claudePillTitle() { return t("Claude plan usage"); },
   get codexPillTitle() { return t("Codex plan usage"); },
+  get antigravityPillTitle() { return t("Antigravity plan usage"); },
   get waiting() { return t("Waiting for a response from Claude Code"); },
   get askingCodex() { return t("Asking Codex…"); },
+  get askingAntigravity() { return t("Asking Antigravity…"); },
   get justNow() { return t("just now"); },
   minAgo: (n: number) => t("{n} min ago", { n }),
   hAgo: (n: number) => t("{n} h ago", { n }),
@@ -125,6 +140,59 @@ export function parseCodexPlan(result: unknown, now = Date.now()): CodexPlanUsag
   return usage.fiveHour || usage.sevenDay ? usage : null;
 }
 
+// ── Antigravity ───────────────────────────────────────────────────────────────
+
+function parseAgyWindow(raw: unknown): AntigravityPlanWindow | undefined {
+  const w = asObj(raw);
+  if (!w || !isNum(w.usedPercent) || !isNum(w.remainingPercent)) return undefined;
+  const usedPct = Math.min(100, Math.max(0, w.usedPercent));
+  const remainingPct = Math.min(100, Math.max(0, w.remainingPercent));
+  const resetsAt = isNum(w.resetsAt) ? w.resetsAt : Number.POSITIVE_INFINITY;
+  return {
+    group: typeof w.group === "string" ? w.group : "",
+    usedPct,
+    remainingPct,
+    resetText: typeof w.resetText === "string" ? w.resetText : "",
+    resetsAt,
+  };
+}
+
+/** Parses the Rust `usage::antigravity::AntigravityUsage` payload. */
+export function parseAntigravityPlan(result: unknown, now = Date.now()): AntigravityPlanUsage | null {
+  const r = asObj(result);
+  if (!r) return null;
+  const fiveHour = parseAgyWindow(r.fiveHour);
+  const sevenDay = parseAgyWindow(r.sevenDay);
+  if (!fiveHour && !sevenDay) return null;
+  const updatedAt = isNum(r.updatedAt) && r.updatedAt > 0 ? r.updatedAt : now;
+  const groups = Array.from(
+    new Set([fiveHour?.group, sevenDay?.group].filter((g): g is string => !!g)),
+  );
+  const usage: AntigravityPlanUsage = { updatedAt, groups };
+  if (fiveHour) usage.fiveHour = fiveHour;
+  if (sevenDay) usage.sevenDay = sevenDay;
+  return usage;
+}
+
+/** Antigravity depletion colors: green < 70%, orange 70–89%, red >= 90%. */
+export function antigravityPlanColor(pct: number | null): string {
+  if (pct == null) return "#6B7079";
+  if (pct < 70) return "#22C55E";
+  if (pct < 90) return "#F59E0B";
+  return "#F4505E";
+}
+
+export function antigravitySubtitle(u: AntigravityPlanUsage | null, now = Date.now()): string {
+  if (!u) return PLAN_TEXT.askingAntigravity;
+  const head = u.groups.length > 0 ? `${u.groups[0]} · ` : "";
+  return head + ageLabel(u.updatedAt, now);
+}
+
+export const ANTIGRAVITY_STALE_MS = 180_000;
+
+export const antigravityIsStale = (u: AntigravityPlanUsage | null, now = Date.now()): boolean =>
+  !u || now - u.updatedAt >= ANTIGRAVITY_STALE_MS;
+
 // ── Shared ────────────────────────────────────────────────────────────────────
 
 /** What to show for a window: 0 once its reset time has passed. */
@@ -144,8 +212,8 @@ export function planColor(pct: number | null): string {
   return "#F4505E";
 }
 
-/** "Claude 73%" / "Codex 12%" on the pill; "Claude —" while there are no numbers. */
-export function pillLabel(name: "Claude" | "Codex", u: PlanUsage | null | undefined, now = Date.now()): string {
+/** "Claude 73%" / "Codex 12%" / "Agy 20%" on the pill; "Claude —" while there are no numbers. */
+export function pillLabel(name: "Claude" | "Codex" | "Agy", u: PlanUsage | null | undefined, now = Date.now()): string {
   const pct = dominantPct(u, now);
   return pct == null ? `${name} ${PLAN_TEXT.none}` : `${name} ${Math.round(pct)}%`;
 }

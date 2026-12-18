@@ -89,4 +89,24 @@ export const ICONS = {
   folder: "M3 6.6a2 2 0 0 1 2-2h4.3l2 2.2H19a2 2 0 0 1 2 2v8.6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.6z",
   // chevron.down (stroked)
   chevronDown: "M5.5 9 12 15.5 18.5 9",
+  // clipboard (stroked)
+  clipboard: "M9 4.5h6v2.2H9V4.5zM7 5.5H5.5a1.5 1.5 0 0 0-1.5 1.5v12.5A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5V7a1.5 1.5 0 0 0-1.5-1.5H17",
+  // bell (stroked)
+  bell: "M12 3.5a5 5 0 0 0-5 5v3.8l-1.5 2.4c-.3.5 0 1.1.6 1.1h11.8c.6 0 .9-.6.6-1.1L17 12.3V8.5a5 5 0 0 0-5-5zm-2 14.3a2 2 0 0 0 4 0",
+  // camera / capture (stroked)
+  camera: "M4 7.5a2 2 0 0 1 2-2h2.2l1.4-1.8h4.8l1.4 1.8H18a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2v-10zm8 1.5a3.5 3.5 0 1 0 0 7 3.5 3.5 0 0 0 0-7z",
+  // bluetooth (stroked)
+  bluetooth: "M7 7l10 10-5 4V3l5 4L7 17",
+  // sun (brightness / weather, stroked)
+  sun: "M12 7.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM12 2.5v2M12 19.5v2M4.5 12h-2M21.5 12h-2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4",
+  // mic (stroked)
+  mic: "M12 3.5a2.8 2.8 0 0 0-2.8 2.8v5.4a2.8 2.8 0 0 0 5.6 0V6.3A2.8 2.8 0 0 0 12 3.5zM6.5 11.5a5.5 5.5 0 0 0 11 0M12 17v3.5",
+  // location pin (stroked)
+  pin: "M12 3.5a5.5 5.5 0 0 0-5.5 5.5c0 4.2 5.5 11 5.5 11s5.5-6.8 5.5-11A5.5 5.5 0 0 0 12 3.5zm0 3.3a2.2 2.2 0 1 1 0 4.4 2.2 2.2 0 0 1 0-4.4z",
+  // trash (stroked)
+  trash: "M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v6M14 11v6",
+  // link (stroked)
+  link: "M10 13.5a4.5 4.5 0 0 1 0-6.36l2.12-2.12a4.5 4.5 0 0 1 6.36 6.36l-1.4 1.4M14 10.5a4.5 4.5 0 0 1 0 6.36l-2.12 2.12a4.5 4.5 0 0 1-6.36-6.36l1.4-1.4",
+  // text align (stroked)
+  textDoc: "M5 7h14M5 12h14M5 17h9",
 } as const;

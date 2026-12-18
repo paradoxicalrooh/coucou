@@ -5,6 +5,17 @@
 import { invoke } from "@tauri-apps/api/core";
 import { emitTo, listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import type { TrackLyrics } from "./lyrics";
+import type { ClipboardEntry } from "./clipboard";
+import type { CaptureItem, RecorderStatus } from "./capture";
+import type {
+  BluetoothDeviceInfo,
+  FocusSnapshot,
+  PrivacyIndicators,
+  ToastListenerStatus,
+  WeatherInfo,
+  WinNotificationItem,
+} from "./focus";
 import type { Settings } from "./state";
 import type { RecapHistory, RecapPrefs } from "../recap/summary";
 import type { SpotifyState } from "./spotify";
@@ -273,6 +284,9 @@ export const Bridge = {
    */
   launchSession: (folder: string, prompt: string) => call<boolean>("launch_session", { folder, prompt }),
 
+  /** Terminal CLI profiles with PATH detection (Settings → Agents). */
+  listAgentProfiles: () => call<AgentProfile[]>("list_agent_profiles"),
+
   /** The system's folder picker, `start` open in it; null when cancelled. */
   pickFolder: (start: string | null) => call<string | null>("pick_folder", { start }),
 
@@ -334,6 +348,11 @@ export const Bridge = {
    * is missing, not signed in or slow (15 s).
    */
   codexPlanUsage: () => call<unknown>("codex_plan_usage"),
+  antigravityPlanUsage: () => call<unknown>("antigravity_plan_usage"),
+
+  /** Enables or pauses the 1.5 s system-stats background emitter (Home visible only). */
+  setSystemStatsActive: (active: boolean) => call<void>("set_system_stats_active", { active }),
+  getSystemStats: () => call<SystemStatsPayload>("get_system_stats"),
 
   approvalDecision: (requestId: string, decision: "allow" | "deny") =>
     call<void>("approval_decision", { requestId, decision }),
@@ -490,6 +509,21 @@ export const Bridge = {
   /** Whether there is a Spotify to launch (Settings). */
   spotifyInstalled: () => call<boolean>("spotify_installed"),
 
+  // ── Media / Volume / Lyrics / Visualizer (src-tauri/src/media/) ──────────
+  getSystemVolume: () => call<number | null>("get_system_volume"),
+  setSystemVolume: (percent: number) => call<number | null>("set_system_volume", { percent }),
+  adjustSystemVolume: (deltaPercent: number) => call<number | null>("adjust_system_volume", { deltaPercent }),
+  getTrackLyrics: (artist: string, title: string, album: string | null, durationSecs: number | null) =>
+    call<TrackLyrics | null>("get_track_lyrics", { artist, title, album, durationSecs }),
+  setMusicVisualizerActive: (active: boolean) => call<void>("set_music_visualizer_active", { active }),
+
+  // ── Clipboard History & ClipKeeper (src-tauri/src/clipboard/) ─────────────
+  clipboardList: (query?: string) => call<ClipboardEntry[]>("clipboard_list", { query: query ?? null }),
+  clipboardCopy: (id: string, paste: boolean) => call<boolean>("clipboard_copy", { id, paste }),
+  clipboardToggleKeep: (id: string) => call<ClipboardEntry | null>("clipboard_toggle_keep", { id }),
+  clipboardDelete: (id: string) => call<boolean>("clipboard_delete", { id }),
+  clipboardClear: (includeKept = false) => call<boolean>("clipboard_clear", { includeKept }),
+
   // ── WhatsApp (src-tauri/src/whatsapp) ─────────────────────────────────────
   /** The island's copy, asked once at start (then the "whatsapp" event). Island only. */
   whatsappIsland: () => call<WaIslandView>("whatsapp_island"),
@@ -533,6 +567,47 @@ export const Bridge = {
   updateInstall: () => call<void>("update_install"),
   /** The release's page on github.com. */
   updateOpenPage: () => call<void>("update_open_page"),
+
+  // ── Coucoudoro Focus, Bluetooth, Toasts, Weather, Brightness, Privacy ─────
+  focusState: () => call<FocusSnapshot>("focus_state"),
+  focusStart: () => call<FocusSnapshot>("focus_start"),
+  focusPause: () => call<FocusSnapshot>("focus_pause"),
+  focusReset: () => call<FocusSnapshot>("focus_reset"),
+  focusSkip: () => call<FocusSnapshot>("focus_skip"),
+  focusAddTask: (title: string) => call<FocusSnapshot>("focus_add_task", { title }),
+  focusToggleTask: (id: string) => call<FocusSnapshot>("focus_toggle_task", { id }),
+  focusDeleteTask: (id: string) => call<FocusSnapshot>("focus_delete_task", { id }),
+  stopwatchToggle: () => call<FocusSnapshot>("stopwatch_toggle"),
+  stopwatchReset: () => call<FocusSnapshot>("stopwatch_reset"),
+  bluetoothDevices: () => call<BluetoothDeviceInfo[]>("bluetooth_devices"),
+  notificationList: () => call<WinNotificationItem[]>("notification_list"),
+  toastListenerStatus: () => call<ToastListenerStatus>("toast_listener_status"),
+  weatherFetch: (force = false) => call<WeatherInfo | null>("weather_fetch", { force }),
+  getBrightness: () => call<number | null>("get_brightness"),
+  setBrightness: (percent: number) => call<boolean>("set_brightness", { percent }),
+  setPrivacyActive: (active: boolean) => call<void>("set_privacy_active", { active }),
+  privacyIndicators: () => call<PrivacyIndicators>("privacy_indicators"),
+
+  // ── Capture (Screenshot + Screen Recorder + 30-day History) ───────────────
+  captureFullscreen: () => callOrThrow<CaptureItem | null>("capture_fullscreen"),
+  captureArea: () => callOrThrow<CaptureItem | null>("capture_area"),
+  captureHistoryList: () => call<CaptureItem[]>("capture_history_list"),
+  captureCopyImage: (path: string) => callOrThrow<void>("capture_copy_image", { path }),
+  captureOpenFile: (path: string) => call<void>("capture_open_file", { path }),
+  captureDelete: (id: string) => call<CaptureItem[]>("capture_delete", { id }),
+  captureRecordStart: (withSystemAudio?: boolean, withMic?: boolean) =>
+    callOrThrow<RecorderStatus>("capture_record_start", { withSystemAudio, withMic }),
+  captureRecordStop: () => callOrThrow<CaptureItem | null>("capture_record_stop"),
+  captureRecorderStatus: () => call<RecorderStatus>("capture_recorder_status"),
+
+  // ── Safe Desktop Control & MCP ────────────────────────────────────────────
+  desktopControlAbort: () => call<void>("desktop_control_abort"),
+  desktopControlReset: () => call<void>("desktop_control_reset"),
+  desktopControlConfirm: (id: number, allow: boolean) =>
+    call<boolean>("desktop_control_confirm", { id, allow }),
+  desktopControlSnapshot: () =>
+    call<{ windowTitle: string; elevated: boolean; nodes: unknown[] }>("desktop_control_snapshot"),
+  mcpConfigJson: () => call<string>("mcp_config_json"),
 };
 
 export type SpotifyAction = "playPause" | "next" | "previous" | "seek" | "shuffle" | "repeat" | "volume";
@@ -587,6 +662,7 @@ export type ChatContext =
 export interface ModelInfo {
   id: string;
   label: string;
+  multimodal?: boolean;
 }
 
 /** One row of Settings → Chat → Your AI subscriptions (cli_relay.rs `Status`). */
@@ -746,6 +822,29 @@ export async function onDragDrop(handler: (e: DragDropPayload) => void) {
     window.removeEventListener("drop", onDrop);
     unlisten();
   };
+}
+
+export interface AgentProfile {
+  id: string;
+  name: string;
+  command: string;
+  extraArgs: string[];
+  promptFlag: string | null;
+  isInstalled: boolean;
+  resolvedPath: string | null;
+}
+
+export interface SystemStatsPayload {
+  cpuPercent: number;
+  memoryUsedGb: number;
+  memoryTotalGb: number;
+  memoryPercent: number;
+  netDownBps: number;
+  netUpBps: number;
+  disks: { mount: string; name: string; freeGb: number; totalGb: number; usedPercent: number }[];
+  battery: { present: boolean; percent: number; isCharging: boolean; remainingMinutes: number | null } | null;
+  uptimeSeconds: number;
+  userIdleSeconds: number;
 }
 
 export async function onEvent<T>(name: string, handler: (payload: T) => void) {

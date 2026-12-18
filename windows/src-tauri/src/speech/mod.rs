@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use sherpa_onnx::{
     OfflineRecognizer, OfflineRecognizerConfig, OfflineSpeakerDiarization, OfflineSpeakerDiarizationConfig,
-    OfflineTransducerModelConfig,
+    OfflineTransducerModelConfig, OfflineWhisperModelConfig,
 };
 use tauri::{AppHandle, Emitter};
 
@@ -109,6 +109,121 @@ pub static DIARIZER: ModelSet = ModelSet {
     ],
 };
 
+/// Whisper Base int8 ONNX (~160 MB total, 99 languages).
+pub static WHISPER_BASE: ModelSet = ModelSet {
+    id: "whisper-base",
+    files: &[
+        ModelFile {
+            name: "base-encoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-encoder.int8.onnx",
+            size: 29_120_534,
+            sha256: "0b8fb1304b6109976038efff5ace81720e00386f3ff6b54ee8c75291ca0a1e11",
+        },
+        ModelFile {
+            name: "base-decoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-decoder.int8.onnx",
+            size: 130_672_026,
+            sha256: "9759d217388a01b3a4c7c15533201067b48ae819c4daafc8624e64b9409dc02d",
+        },
+        ModelFile {
+            name: "base-tokens.txt",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-base/resolve/bb53ee204431c90d314c1cc08d28d23e5b7927cc/base-tokens.txt",
+            size: 816_730,
+            sha256: "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+        },
+    ],
+};
+
+/// Whisper Small int8 ONNX (~375 MB total, higher accuracy).
+pub static WHISPER_SMALL: ModelSet = ModelSet {
+    id: "whisper-small",
+    files: &[
+        ModelFile {
+            name: "small-encoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-encoder.int8.onnx",
+            size: 112_442_483,
+            sha256: "4cbe7b22fa9026b843b60a68640c747de05bafb1a11b57edc0e66c232d9f33a9",
+        },
+        ModelFile {
+            name: "small-decoder.int8.onnx",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-decoder.int8.onnx",
+            size: 262_226_114,
+            sha256: "acad50b5c782696e91b55914cc5ab4f756f1532f76e22aa6fc615f39fb69a8ee",
+        },
+        ModelFile {
+            name: "small-tokens.txt",
+            url: "https://huggingface.co/csukuangfj/sherpa-onnx-whisper-small/resolve/8f3c18b358db4d1f2fc1eae49d75cd20989e4309/small-tokens.txt",
+            size: 816_730,
+            sha256: "b34b360dbb493e781e479794586d661700670d65564001f23024971d1f2fa126",
+        },
+    ],
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SttBackend {
+    Parakeet,
+    WhisperBase,
+    WhisperSmall,
+    OpenAiApi,
+    GroqApi,
+    CustomStt,
+}
+
+impl SttBackend {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "whisper_base" => Self::WhisperBase,
+            "whisper_small" => Self::WhisperSmall,
+            "openai_api" => Self::OpenAiApi,
+            "groq_api" => Self::GroqApi,
+            "custom_stt" => Self::CustomStt,
+            _ => Self::Parakeet,
+        }
+    }
+
+    pub fn is_local(self) -> bool {
+        matches!(self, Self::Parakeet | Self::WhisperBase | Self::WhisperSmall)
+    }
+}
+
+struct SttConfig {
+    backend: SttBackend,
+    cloud_model: String,
+    custom_url: String,
+}
+
+fn stt_config() -> &'static Mutex<SttConfig> {
+    static C: OnceLock<Mutex<SttConfig>> = OnceLock::new();
+    C.get_or_init(|| {
+        Mutex::new(SttConfig {
+            backend: SttBackend::Parakeet,
+            cloud_model: "gpt-4o-mini-transcribe".into(),
+            custom_url: String::new(),
+        })
+    })
+}
+
+pub fn configure_stt(backend: &str, cloud_model: &str, custom_url: &str) {
+    let parsed = SttBackend::parse(backend);
+    let mut cfg = stt_config().lock().unwrap();
+    let changed = cfg.backend != parsed;
+    cfg.backend = parsed;
+    cfg.cloud_model = cloud_model.trim().to_string();
+    cfg.custom_url = custom_url.trim().to_string();
+    drop(cfg);
+    if changed {
+        unload();
+    }
+}
+
+pub fn active_backend() -> SttBackend {
+    stt_config().lock().unwrap().backend
+}
+
+pub fn is_local_backend() -> bool {
+    active_backend().is_local()
+}
+
 pub fn models_dir() -> PathBuf {
     crate::settings::local_dir().join("Models")
 }
@@ -125,42 +240,74 @@ pub enum ModelState {
     Failed { error: String },
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsStatus {
     pub parakeet: ModelState,
-    /// Size of the whole download in MB, both sets.
+    pub whisper_base: ModelState,
+    pub whisper_small: ModelState,
+    /// Size of the Parakeet + Diarizer download in MB.
     pub download_mb: u64,
+    pub whisper_base_mb: u64,
+    pub whisper_small_mb: u64,
 }
 
 struct Downloads {
-    running: bool,
+    running: Option<String>,
     fraction: f64,
-    error: Option<String>,
+    error: Option<(String, String)>,
 }
 
 fn downloads() -> &'static Mutex<Downloads> {
     static D: OnceLock<Mutex<Downloads>> = OnceLock::new();
-    D.get_or_init(|| Mutex::new(Downloads { running: false, fraction: 0.0, error: None }))
+    D.get_or_init(|| Mutex::new(Downloads { running: None, fraction: 0.0, error: None }))
 }
 
-/// Both sets count as one download: dictation and the Notetaker are ready together.
-pub fn status() -> ModelsStatus {
-    let d = downloads().lock().unwrap();
-    let parakeet = if d.running {
+fn state_for(kind: &str, ready: bool, d: &Downloads) -> ModelState {
+    if d.running.as_deref() == Some(kind) {
         ModelState::Downloading { fraction: d.fraction }
-    } else if PARAKEET.is_present() && DIARIZER.is_present() {
+    } else if ready {
         ModelState::Ready
-    } else if let Some(error) = &d.error {
-        ModelState::Failed { error: error.clone() }
+    } else if let Some((err_kind, err)) = &d.error {
+        if err_kind == kind {
+            ModelState::Failed { error: err.clone() }
+        } else {
+            ModelState::Missing
+        }
     } else {
         ModelState::Missing
-    };
-    ModelsStatus { parakeet, download_mb: (PARAKEET.total_size() + DIARIZER.total_size()) / 1_000_000 }
+    }
+}
+
+/// Model sets status for Settings → Speech & Models.
+pub fn status() -> ModelsStatus {
+    let d = downloads().lock().unwrap();
+    ModelsStatus {
+        parakeet: state_for("parakeet", PARAKEET.is_present() && DIARIZER.is_present(), &d),
+        whisper_base: state_for("whisper_base", WHISPER_BASE.is_present(), &d),
+        whisper_small: state_for("whisper_small", WHISPER_SMALL.is_present(), &d),
+        download_mb: (PARAKEET.total_size() + DIARIZER.total_size()) / 1_000_000,
+        whisper_base_mb: WHISPER_BASE.total_size() / 1_000_000,
+        whisper_small_mb: WHISPER_SMALL.total_size() / 1_000_000,
+    }
 }
 
 pub fn is_ready() -> bool {
-    PARAKEET.is_present()
+    match active_backend() {
+        SttBackend::Parakeet => PARAKEET.is_present(),
+        SttBackend::WhisperBase => WHISPER_BASE.is_present(),
+        SttBackend::WhisperSmall => WHISPER_SMALL.is_present(),
+        SttBackend::OpenAiApi => {
+            crate::secrets::present("stt-api-key") || crate::secrets::present("openai-api-key")
+        }
+        SttBackend::GroqApi => {
+            crate::secrets::present("groq-api-key") || crate::secrets::present("stt-api-key")
+        }
+        SttBackend::CustomStt => {
+            let url = stt_config().lock().unwrap().custom_url.clone();
+            !url.is_empty() && crate::net::normalise_server_url(&url).is_ok()
+        }
+    }
 }
 
 fn emit_status(app: &AppHandle) {
@@ -168,40 +315,60 @@ fn emit_status(app: &AppHandle) {
     crate::voice::sync(app);
 }
 
-/// Downloads what is missing, with the progress in `speech-models` events.
+/// Downloads what is missing for the active/parakeet set.
 pub fn download(app: AppHandle) {
+    let kind = match active_backend() {
+        SttBackend::WhisperBase => "whisper_base",
+        SttBackend::WhisperSmall => "whisper_small",
+        _ => "parakeet",
+    };
+    download_kind(app, kind.into());
+}
+
+pub fn download_kind(app: AppHandle, kind: String) {
+    let kind_norm = match kind.as_str() {
+        "whisper_base" => "whisper_base",
+        "whisper_small" => "whisper_small",
+        _ => "parakeet",
+    }
+    .to_string();
     {
         let mut d = downloads().lock().unwrap();
-        if d.running {
+        if d.running.is_some() {
             return;
         }
-        d.running = true;
+        d.running = Some(kind_norm.clone());
         d.fraction = 0.0;
         d.error = None;
     }
     emit_status(&app);
     tauri::async_runtime::spawn(async move {
-        let result = download_all(&app).await;
+        let result = download_sets(&app, &kind_norm).await;
         {
             let mut d = downloads().lock().unwrap();
-            d.running = false;
+            d.running = None;
             if let Err(err) = &result {
-                d.error = Some(err.clone());
+                d.error = Some((kind_norm.clone(), err.clone()));
             }
         }
         match result {
             Ok(()) => {
-                crate::log::line("speech models downloaded");
+                crate::log::line(format!("speech models ({kind_norm}) downloaded"));
                 preload();
             }
-            Err(err) => crate::log::line(format!("speech models download failed: {err}")),
+            Err(err) => crate::log::line(format!("speech models ({kind_norm}) download failed: {err}")),
         }
         emit_status(&app);
     });
 }
 
-async fn download_all(app: &AppHandle) -> Result<(), String> {
-    let total = PARAKEET.total_size() + DIARIZER.total_size();
+async fn download_sets(app: &AppHandle, kind: &str) -> Result<(), String> {
+    let sets: Vec<&'static ModelSet> = match kind {
+        "whisper_base" => vec![&WHISPER_BASE],
+        "whisper_small" => vec![&WHISPER_SMALL],
+        _ => vec![&PARAKEET, &DIARIZER],
+    };
+    let total: u64 = sets.iter().map(|s| s.total_size()).sum();
     let mut done: u64 = 0;
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -210,7 +377,7 @@ async fn download_all(app: &AppHandle) -> Result<(), String> {
         .build()
         .map_err(|e| e.to_string())?;
     let mut last_emit = Instant::now();
-    for set in [&PARAKEET, &DIARIZER] {
+    for set in sets {
         let dir = set.dir();
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         for file in set.files {
@@ -255,19 +422,39 @@ async fn download_all(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Deletes the models (Settings → Remove the models).
+/// Deletes models (`parakeet` | `whisper_base` | `whisper_small` | `"all"`).
 pub fn remove(app: &AppHandle) {
+    remove_kind(app, "all".into());
+}
+
+pub fn remove_kind(app: &AppHandle, kind: String) {
     unload();
-    let _ = std::fs::remove_dir_all(PARAKEET.dir());
-    let _ = std::fs::remove_dir_all(DIARIZER.dir());
+    match kind.as_str() {
+        "parakeet" => {
+            let _ = std::fs::remove_dir_all(PARAKEET.dir());
+            let _ = std::fs::remove_dir_all(DIARIZER.dir());
+        }
+        "whisper_base" => {
+            let _ = std::fs::remove_dir_all(WHISPER_BASE.dir());
+        }
+        "whisper_small" => {
+            let _ = std::fs::remove_dir_all(WHISPER_SMALL.dir());
+        }
+        _ => {
+            let _ = std::fs::remove_dir_all(PARAKEET.dir());
+            let _ = std::fs::remove_dir_all(DIARIZER.dir());
+            let _ = std::fs::remove_dir_all(WHISPER_BASE.dir());
+            let _ = std::fs::remove_dir_all(WHISPER_SMALL.dir());
+        }
+    }
     downloads().lock().unwrap().error = None;
     emit_status(app);
 }
 
 // ── Recognition ───────────────────────────────────────────────────────────────
 
-fn recognizer_slot() -> &'static Mutex<Option<Arc<OfflineRecognizer>>> {
-    static R: OnceLock<Mutex<Option<Arc<OfflineRecognizer>>>> = OnceLock::new();
+fn recognizer_slot() -> &'static Mutex<Option<(SttBackend, Arc<OfflineRecognizer>)>> {
+    static R: OnceLock<Mutex<Option<(SttBackend, Arc<OfflineRecognizer>)>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(None))
 }
 
@@ -277,45 +464,160 @@ fn load_lock() -> &'static Mutex<()> {
     L.get_or_init(|| Mutex::new(()))
 }
 
+static KEEP_IN_MEMORY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static UNLOAD_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(300);
+static LAST_USED_SECS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static REAPER_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn touch_used() {
+    LAST_USED_SECS.store(now_secs(), std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn configure_memory(keep_in_memory: bool, unload_minutes: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    KEEP_IN_MEMORY.store(keep_in_memory, Relaxed);
+    let mins = u64::from(unload_minutes.clamp(1, 120));
+    UNLOAD_SECS.store(mins * 60, Relaxed);
+    if !keep_in_memory && recognizer_slot().lock().unwrap().is_some() {
+        ensure_reaper();
+    }
+}
+
+fn ensure_reaper() {
+    use std::sync::atomic::Ordering::{AcqRel, Relaxed};
+    if KEEP_IN_MEMORY.load(Relaxed) || REAPER_RUNNING.swap(true, AcqRel) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("coucou-speech-reaper".into())
+        .spawn(|| {
+            loop {
+                std::thread::sleep(Duration::from_secs(30));
+                if recognizer_slot().lock().unwrap().is_none() {
+                    break;
+                }
+                if KEEP_IN_MEMORY.load(Relaxed)
+                    || crate::voice::is_listening()
+                    || IN_FLIGHT.load(Relaxed) > 0
+                {
+                    continue;
+                }
+                let idle = now_secs().saturating_sub(LAST_USED_SECS.load(Relaxed));
+                if idle >= UNLOAD_SECS.load(Relaxed) {
+                    unload();
+                    crate::log::line(format!("Parakeet unloaded after {idle}s idle"));
+                    break;
+                }
+            }
+            REAPER_RUNNING.store(false, Relaxed);
+        })
+        .ok();
+}
+
 fn threads() -> i32 {
     std::thread::available_parallelism().map(|n| n.get().clamp(1, 4) as i32).unwrap_or(2)
 }
 
-/// The loaded recognizer, loading it on first use (about 2 s).
+/// The loaded local recognizer (Parakeet or Whisper), loading on first use.
 pub fn recognizer() -> Option<Arc<OfflineRecognizer>> {
-    if let Some(r) = recognizer_slot().lock().unwrap().clone() {
-        return Some(r);
+    let backend = active_backend();
+    if !backend.is_local() {
+        return None;
     }
-    if !PARAKEET.is_present() {
+    if let Some((kind, r)) = recognizer_slot().lock().unwrap().as_ref() {
+        if *kind == backend {
+            return Some(r.clone());
+        }
+    }
+    let ready = match backend {
+        SttBackend::Parakeet => PARAKEET.is_present(),
+        SttBackend::WhisperBase => WHISPER_BASE.is_present(),
+        SttBackend::WhisperSmall => WHISPER_SMALL.is_present(),
+        _ => false,
+    };
+    if !ready {
         return None;
     }
     let _guard = load_lock().lock().unwrap();
-    if let Some(r) = recognizer_slot().lock().unwrap().clone() {
-        return Some(r);
+    if let Some((kind, r)) = recognizer_slot().lock().unwrap().as_ref() {
+        if *kind == backend {
+            return Some(r.clone());
+        }
     }
+    // Drop previously loaded model before allocating the newly selected one.
+    *recognizer_slot().lock().unwrap() = None;
+
     let mut config = OfflineRecognizerConfig::default();
-    config.model_config.transducer = OfflineTransducerModelConfig {
-        encoder: Some(PARAKEET.path("encoder.int8.onnx")),
-        decoder: Some(PARAKEET.path("decoder.int8.onnx")),
-        joiner: Some(PARAKEET.path("joiner.int8.onnx")),
+    let label = match backend {
+        SttBackend::Parakeet => {
+            config.model_config.transducer = OfflineTransducerModelConfig {
+                encoder: Some(PARAKEET.path("encoder.int8.onnx")),
+                decoder: Some(PARAKEET.path("decoder.int8.onnx")),
+                joiner: Some(PARAKEET.path("joiner.int8.onnx")),
+            };
+            config.model_config.tokens = Some(PARAKEET.path("tokens.txt"));
+            config.model_config.model_type = Some("nemo_transducer".into());
+            "Parakeet"
+        }
+        SttBackend::WhisperBase => {
+            config.model_config.whisper = OfflineWhisperModelConfig {
+                encoder: Some(WHISPER_BASE.path("base-encoder.int8.onnx")),
+                decoder: Some(WHISPER_BASE.path("base-decoder.int8.onnx")),
+                language: Some(String::new()),
+                task: Some("transcribe".into()),
+                ..Default::default()
+            };
+            config.model_config.tokens = Some(WHISPER_BASE.path("base-tokens.txt"));
+            config.model_config.model_type = Some("whisper".into());
+            "Whisper Base"
+        }
+        SttBackend::WhisperSmall => {
+            config.model_config.whisper = OfflineWhisperModelConfig {
+                encoder: Some(WHISPER_SMALL.path("small-encoder.int8.onnx")),
+                decoder: Some(WHISPER_SMALL.path("small-decoder.int8.onnx")),
+                language: Some(String::new()),
+                task: Some("transcribe".into()),
+                ..Default::default()
+            };
+            config.model_config.tokens = Some(WHISPER_SMALL.path("small-tokens.txt"));
+            config.model_config.model_type = Some("whisper".into());
+            "Whisper Small"
+        }
+        _ => return None,
     };
-    config.model_config.tokens = Some(PARAKEET.path("tokens.txt"));
-    config.model_config.model_type = Some("nemo_transducer".into());
     config.model_config.num_threads = threads();
     let started = Instant::now();
     let r = OfflineRecognizer::create(&config).map(Arc::new);
     match &r {
-        Some(_) => crate::log::line(format!("Parakeet loaded in {:?}", started.elapsed())),
-        None => crate::log::line("Parakeet could not be loaded"),
+        Some(_) => crate::log::line(format!("{label} loaded in {:?}", started.elapsed())),
+        None => crate::log::line(format!("{label} could not be loaded")),
     }
-    *recognizer_slot().lock().unwrap() = r.clone();
+    *recognizer_slot().lock().unwrap() = r.as_ref().map(|arc| (backend, arc.clone()));
+    if r.is_some() {
+        touch_used();
+        ensure_reaper();
+    }
     r
 }
 
-/// Loads the model in the background, so the first dictation is not slowed down.
+/// Loads the active local model in the background when enabled.
 pub fn preload() {
-    if !PARAKEET.is_present() || recognizer_slot().lock().unwrap().is_some() {
+    let backend = active_backend();
+    if !backend.is_local() {
         return;
+    }
+    if let Some((kind, _)) = recognizer_slot().lock().unwrap().as_ref() {
+        if *kind == backend {
+            return;
+        }
     }
     std::thread::spawn(|| {
         let _ = recognizer();
@@ -358,8 +660,127 @@ pub fn padded(chunk: &[f32]) -> Vec<f32> {
     out
 }
 
-/// Transcribes 16 kHz mono audio.
+/// Encodes 16 kHz mono f32 samples into a standard RIFF WAV byte buffer.
+pub fn pcm_f32_to_wav_bytes(samples: &[f32], sample_rate: u32) -> Vec<u8> {
+    let data_bytes = (samples.len() * 2) as u32;
+    let riff_size = 36 + data_bytes;
+    let byte_rate = sample_rate * 2;
+    let mut out = Vec::with_capacity(44 + data_bytes as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // PCM
+    out.extend_from_slice(&1u16.to_le_bytes()); // mono
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes()); // block align
+    out.extend_from_slice(&16u16.to_le_bytes()); // bits/sample
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_bytes.to_le_bytes());
+    for &s in samples {
+        let q = (s.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+        out.extend_from_slice(&q.to_le_bytes());
+    }
+    out
+}
+
+/// Builds a pure-Rust multipart/form-data payload with `file` (`audio.wav`) and `model`.
+fn build_multipart_wav(wav: &[u8], model: &str) -> (String, Vec<u8>) {
+    let boundary = "----CoucouSttBoundary7a9e4c1b2f";
+    let mut body = Vec::with_capacity(wav.len() + 512);
+    let safe_model: String = model.chars().filter(|c| !matches!(c, '\r' | '\n' | '"')).collect();
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\n{safe_model}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"audio.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(wav);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+fn transcribe_remote(samples: &[f32], backend: SttBackend) -> Option<Transcript> {
+    if samples.len() < (SAMPLE_RATE as usize) / 4 {
+        return Some(Transcript::default());
+    }
+    let (cloud_model, custom_url) = {
+        let c = stt_config().lock().unwrap();
+        (c.cloud_model.clone(), c.custom_url.clone())
+    };
+    let (endpoint, model, key) = match backend {
+        SttBackend::OpenAiApi => {
+            let url = reqwest::Url::parse("https://api.openai.com/v1/audio/transcriptions").ok()?;
+            let key = crate::secrets::get("stt-api-key")
+                .or_else(|| crate::secrets::get("openai-api-key"))?;
+            let model = if cloud_model.is_empty() { "gpt-4o-mini-transcribe".into() } else { cloud_model };
+            (url, model, Some(key))
+        }
+        SttBackend::GroqApi => {
+            let url = reqwest::Url::parse("https://api.groq.com/openai/v1/audio/transcriptions").ok()?;
+            let key = crate::secrets::get("groq-api-key")
+                .or_else(|| crate::secrets::get("stt-api-key"))?;
+            let model = if cloud_model.is_empty() || cloud_model.starts_with("gpt-4o") {
+                "whisper-large-v3-turbo".into()
+            } else {
+                cloud_model
+            };
+            (url, model, Some(key))
+        }
+        SttBackend::CustomStt => {
+            let base = crate::net::normalise_server_url(&custom_url).ok()?;
+            let url = if base.path().ends_with("audio/transcriptions") {
+                base.clone()
+            } else {
+                reqwest::Url::parse(&crate::net::join(&base, "v1/audio/transcriptions")).ok()?
+            };
+            let key = crate::secrets::get("stt-api-key").or_else(|| crate::secrets::get("openai-compatible-key"));
+            let model = if cloud_model.is_empty() { "whisper-1".into() } else { cloud_model };
+            (url, model, key)
+        }
+        _ => return None,
+    };
+
+    let wav = pcm_f32_to_wav_bytes(samples, SAMPLE_RATE);
+    let (ctype, body) = build_multipart_wav(&wav, &model);
+    let text = tauri::async_runtime::block_on(async move {
+        let client = crate::net::client(&endpoint, Duration::from_secs(30)).ok()?;
+        let mut req = client.post(endpoint).header("Content-Type", ctype).body(body);
+        if let Some(k) = key {
+            req = req.bearer_auth(k);
+        }
+        let resp = req.send().await.ok()?;
+        if !resp.status().is_success() {
+            let st = resp.status();
+            let err_body = crate::net::read_capped(resp, crate::net::MAX_ERROR_BODY).await.unwrap_or_default();
+            crate::log::line(format!("speech: remote STT HTTP {st}: {}", crate::net::error_detail(&err_body)));
+            return None;
+        }
+        let bytes = crate::net::read_capped(resp, crate::net::MAX_BODY).await.ok()?;
+        let parsed: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        parsed["text"].as_str().map(|s| s.trim().to_string())
+    })?;
+    Some(Transcript { text, words: Vec::new() })
+}
+
+/// Transcribes 16 kHz mono audio via active local (`Parakeet` / `Whisper`) or Cloud BYOK backend.
 pub fn transcribe(samples: &[f32]) -> Option<Transcript> {
+    let backend = active_backend();
+    if !backend.is_local() {
+        return transcribe_remote(samples, backend);
+    }
+    IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    struct DropGuard;
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            touch_used();
+            IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _guard = DropGuard;
     let rec = recognizer()?;
     let mut out = Transcript::default();
     for (offset, chunk) in audio::split_for_model(samples, SAMPLE_RATE, MAX_CHUNK_SECONDS) {
@@ -475,12 +896,25 @@ mod tests {
     fn the_downloads_add_up() {
         assert_eq!(PARAKEET.total_size(), 652_184_281 + 11_845_275 + 6_355_277 + 93_939);
         assert!(DIARIZER.total_size() < 40_000_000);
-        for set in [&PARAKEET, &DIARIZER] {
+        assert_eq!(WHISPER_BASE.total_size(), 29_120_534 + 130_672_026 + 816_730);
+        assert_eq!(WHISPER_SMALL.total_size(), 112_442_483 + 262_226_114 + 816_730);
+        for set in [&PARAKEET, &DIARIZER, &WHISPER_BASE, &WHISPER_SMALL] {
             for f in set.files {
                 assert_eq!(f.sha256.len(), 64, "{}", f.name);
                 assert!(f.url.starts_with("https://huggingface.co/"), "{}", f.name);
             }
         }
+    }
+
+    #[test]
+    fn wav_and_multipart_encode_validly() {
+        let wav = pcm_f32_to_wav_bytes(&[0.0, 0.5, -0.5], 16_000);
+        assert_eq!(&wav[..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(wav.len(), 44 + 6);
+        let (ctype, body) = build_multipart_wav(&wav, "gpt-4o-mini-transcribe");
+        assert!(ctype.starts_with("multipart/form-data; boundary="));
+        assert!(String::from_utf8_lossy(&body).contains("name=\"model\"\r\n\r\ngpt-4o-mini-transcribe"));
     }
 }
 

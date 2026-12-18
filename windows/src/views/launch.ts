@@ -10,7 +10,7 @@
 import { h, svg, clear } from "./dom";
 import { ICONS } from "./icons";
 import { Bridge } from "../core/bridge";
-import { Launch, projectName } from "../core/launch";
+import { Launch, projectName, terminalAgentLabel } from "../core/launch";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
 import { washRGBA } from "../core/layout";
@@ -138,11 +138,19 @@ export function buildLaunch(actions: ViewActions): ViewHost {
 
   function sync() {
     const folder = Launch.folder;
+    const agent = terminalAgentLabel(State.settings);
+    const isClaude = agent.id === "claude";
+    title.textContent = isClaude ? t("New Claude Code session") : t("New {agent} session", { agent: agent.name });
+    input.placeholder = isClaude ? t("What should Claude do?") : t("What should {agent} do?", { agent: agent.name });
     projectLabel.textContent = folder ? projectName(folder) : t("Choose a project");
     projectBtn.title = folder ?? "";
     projectBtn.classList.toggle("open", menuOpen);
     send.disabled = folder == null;
-    hint.textContent = failed ? t("Couldn't open the terminal in this folder.") : t("Opens your terminal in the project, with Claude Code and your words.");
+    hint.textContent = failed
+      ? t("Couldn't open the terminal in this folder.")
+      : isClaude
+        ? t("Opens your terminal in the project, with Claude Code and your words.")
+        : t("Opens your terminal in the project, with {agent} and your words.", { agent: agent.name });
     hint.classList.toggle("is-failed", failed);
   }
 

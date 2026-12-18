@@ -231,7 +231,12 @@ fn parse_models(p: &Provider, json: &Value) -> Vec<ModelInfo> {
             let free = p.id == "openrouter" && is_free(m, &id);
             let name = m.get("name").and_then(Value::as_str).unwrap_or(&id);
             let label = if free && !name.to_lowercase().contains("(free)") { format!("{name} (free)") } else { name.to_string() };
-            Some((ModelInfo { id, label }, created, free))
+            let arch_mm = m
+                .pointer("/architecture/input_modalities")
+                .and_then(Value::as_array)
+                .map(|mods| mods.iter().any(|x| matches!(x.as_str(), Some("image" | "video"))));
+            let multimodal = Some(arch_mm.unwrap_or_else(|| is_multimodal_model(p.id, &id)));
+            Some((ModelInfo { id, label, multimodal }, created, free))
         })
         .collect();
     match p.id {
@@ -328,6 +333,163 @@ fn file_part(path: &str) -> Option<FilePart> {
         return None;
     }
     std::fs::read_to_string(path).ok().map(FilePart::Text)
+}
+
+/// Non-streaming single-turn completion for OpenAI, Google AI, or OpenRouter
+/// (used by Eloquent Flow clean-up and the fast command router).
+pub async fn complete_once(
+    provider_id: &str,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+) -> Result<String, String> {
+    let p = provider(provider_id).ok_or_else(|| format!("unknown provider: {provider_id}"))?;
+    let key = secrets::get(p.key).ok_or_else(|| format!("missing key for {}", p.name))?;
+    let endpoint = url(p, "chat/completions")?;
+    let chosen_model = if model.trim().is_empty() { p.default_model } else { model.trim() };
+    let mut body = json!({
+        "model": chosen_model,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+    });
+    body[p.max_tokens_field] = json!(max_tokens);
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("{}: {e}", p.name))?;
+    let resp = client
+        .post(endpoint)
+        .bearer_auth(&key)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("{}: {e}", p.name))?;
+    let status = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&status) {
+        return Err(format!("{} HTTP {status}: {text}", p.name));
+    }
+    let parsed: Value = serde_json::from_str(&text).map_err(|e| format!("{}: {e}", p.name))?;
+    let content = parsed["choices"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|c| c.pointer("/message/content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cleaned = crate::local_chat::filter_thinking_blocks(content);
+    if cleaned.is_empty() {
+        return Err(t("No response text."));
+    }
+    Ok(cleaned)
+}
+
+/// Returns `true` if the given provider/model supports multimodal image input
+/// (screen perception). Text-only reasoning models (e.g. Nemotron Ultra, DeepSeek-R1)
+/// return `false` so Coucou can run in Limited Text-Only Mode without capturing screenshots.
+pub fn is_multimodal_model(provider_id: &str, model_id: &str) -> bool {
+    let m = model_id.trim().to_lowercase();
+    if m.is_empty() {
+        // Default models for Anthropic, Google Gemini, OpenAI GPT-4o, and OpenRouter Auto support vision.
+        return matches!(provider_id, "anthropic" | "google" | "openai");
+    }
+    if m.contains("vision") || m.contains("-vl") || m.contains("vl-") || m.contains("/vl") || m.contains("omni") || m.contains("multimodal") || m.contains("-mm") {
+        return true;
+    }
+    match provider_id {
+        "anthropic" => !m.starts_with("claude-2") && !m.starts_with("claude-instant"),
+        "google" => m.contains("gemini"),
+        "openai" => {
+            m.contains("gpt-4o")
+                || m.contains("gpt-4.1")
+                || m.contains("gpt-4.5")
+                || m.contains("gpt-5")
+                || m.starts_with("o1")
+                || m.starts_with("o3")
+                || m.starts_with("o4")
+                || m.contains("computer-use")
+        }
+        _ => {
+            // OpenRouter, Ollama, LM Studio, Custom: require known vision-capable families.
+            [
+                "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "claude-3", "claude-4", "claude-sonnet-4",
+                "claude-opus-4", "claude-opus-5", "gemini-", "gemini2", "gemini3",
+                "gemma-3", "gemma3", "gemma-4", "gemma4", "llama-4", "llama-3.2-11b",
+                "llama-3.2-90b", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "qwen3.5", "llava",
+                "pixtral", "minicpm-v", "internvl", "molmo", "phi-3.5-vision", "phi-4-multimodal",
+                "mistral-small-3",
+            ]
+            .iter()
+            .any(|tok| m.contains(tok))
+        }
+    }
+}
+
+/// Single turn for Wake Voice against OpenAI, Google AI (Gemini), or OpenRouter.
+/// Sends `tools` in OpenAI function format; if the model rejects tools with HTTP 400,
+/// retries once without tools so plain Q&A still works.
+pub async fn voice_turn(
+    provider_id: &str,
+    model: &str,
+    system: &str,
+    messages: &[Value],
+    tools: &[Value],
+) -> Result<Value, String> {
+    let p = provider(provider_id).ok_or_else(|| format!("unknown provider: {provider_id}"))?;
+    let key = secrets::get(p.key).ok_or_else(|| format!("missing key for {}", p.name))?;
+    let endpoint = url(p, "chat/completions")?;
+    let chosen_model = if model.trim().is_empty() { p.default_model } else { model.trim() };
+
+    let mut full_msgs = Vec::with_capacity(messages.len() + 1);
+    full_msgs.push(json!({ "role": "system", "content": system }));
+    full_msgs.extend_from_slice(messages);
+
+    let send = |with_tools: bool| {
+        let mut body = json!({
+            "model": chosen_model,
+            "messages": full_msgs,
+        });
+        body[p.max_tokens_field] = json!(512);
+        if with_tools && !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let endpoint = endpoint.clone();
+        let key = key.clone();
+        async move {
+            let client = reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| (0u16, format!("{}: {e}", p.name)))?;
+            let resp = client
+                .post(endpoint)
+                .bearer_auth(&key)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|e| (0u16, format!("{}: {e}", p.name)))?;
+            let status = resp.status();
+            let text = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                return Err((status.as_u16(), format!("{} HTTP {}: {text}", p.name, status.as_u16())));
+            }
+            let parsed: Value = serde_json::from_str(&text).map_err(|e| (0u16, format!("{}: {e}", p.name)))?;
+            parsed["choices"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .cloned()
+                .ok_or_else(|| (0u16, format!("{}: empty choices", p.name)))
+        }
+    };
+
+    match send(true).await {
+        Ok(msg) => Ok(msg),
+        Err((400, _)) if !tools.is_empty() => send(false).await.map_err(|(_, e)| e),
+        Err((_, e)) => Err(e),
+    }
 }
 
 #[cfg(test)]
@@ -506,5 +668,37 @@ mod tests {
         assert!(content.ends_with("\n\nPlease answer"));
 
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn openrouter_omni_and_input_modalities_are_detected_as_multimodal() {
+        assert!(is_multimodal_model(
+            "openrouter",
+            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free"
+        ));
+        assert!(!is_multimodal_model(
+            "openrouter",
+            "nvidia/llama-3.1-nemotron-ultra-253b-v1:free"
+        ));
+
+        let payload = json!({
+            "data": [
+                {
+                    "id": "custom/some-omni-model",
+                    "name": "Custom Omni",
+                    "architecture": { "input_modalities": ["text", "image", "audio"] }
+                },
+                {
+                    "id": "custom/text-only-model",
+                    "name": "Custom Text",
+                    "architecture": { "input_modalities": ["text"] }
+                }
+            ]
+        });
+        let models = parse_models(p("openrouter"), &payload);
+        let omni = models.iter().find(|m| m.id == "custom/some-omni-model").unwrap();
+        let text = models.iter().find(|m| m.id == "custom/text-only-model").unwrap();
+        assert_eq!(omni.multimodal, Some(true));
+        assert_eq!(text.multimodal, Some(false));
     }
 }

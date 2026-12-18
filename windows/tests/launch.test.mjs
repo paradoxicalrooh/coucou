@@ -19,7 +19,7 @@ globalThis.localStorage = {
 
 const {
   DROP_LIST, DROP_TEXT_RIGHT_WITH_LIST, Launch, Launcher, MAX_PROJECTS, dropTargetAt, dropTargets, dropTargetsLayout,
-  isRootOrHome, normalizeFolder, projectName, rememberProject,
+  isRootOrHome, normalizeFolder, projectName, rememberProject, terminalAgentLabel,
 } = await import("../src/core/launch.ts");
 const { buildLaunch } = await import("../src/views/launch.ts");
 const { buildSessionDropList } = await import("../src/views/session-drop.ts");
@@ -287,4 +287,23 @@ test("the drop card's list shows the sessions and lights the one under the point
   State.tasks = [task("integration_github", null)];
   list.sync(true);
   assert.ok(!list.el.classList.contains("on"), "no session: no list");
+});
+
+test("terminalAgentLabel and launch card follow the configured default terminal CLI", () => {
+  assert.deepEqual(terminalAgentLabel({ defaultTerminalAgent: "claude", customTerminalCommand: "" }), { id: "claude", name: "Claude Code" });
+  assert.deepEqual(terminalAgentLabel({ defaultTerminalAgent: "antigravity", customTerminalCommand: "" }), { id: "antigravity", name: "Antigravity" });
+  assert.deepEqual(terminalAgentLabel({ defaultTerminalAgent: "custom", customTerminalCommand: "C:\\bin\\my-cli.exe" }), { id: "custom", name: "my-cli.exe" });
+
+  const prev = State.settings.defaultTerminalAgent;
+  try {
+    State.settings.defaultTerminalAgent = "antigravity";
+    Launch.projects = ["/srv/site"];
+    Launch.folder = "/srv/site";
+    const { $ } = card();
+    assert.equal($(".launch-title").textContent, "New Antigravity session");
+    assert.equal($(".chat-input").placeholder, "What should Antigravity do?");
+    assert.equal($(".launch-hint").textContent, "Opens your terminal in the project, with Antigravity and your words.");
+  } finally {
+    State.settings.defaultTerminalAgent = prev;
+  }
 });

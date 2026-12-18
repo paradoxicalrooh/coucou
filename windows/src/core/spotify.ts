@@ -34,11 +34,14 @@ export interface SpotifyState {
   repeat: boolean;
   /** 0…100. */
   volume: number;
+  sourceApp?: string | null;
+  sourceLabel?: string | null;
 }
 
 export const IDLE_SPOTIFY: SpotifyState = {
   running: false, installed: false, track: null, playing: false,
   position: 0, positionAt: 0, shuffle: false, repeat: false, volume: 50,
+  sourceApp: null, sourceLabel: null,
 };
 
 /** The page's copy of the player, and the cover of the track that has one. */

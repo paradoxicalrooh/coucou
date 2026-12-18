@@ -5,14 +5,15 @@
 import { beforeEach, test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  claudeSubtitle, codexIsStale, codexResetsLabel, codexSubtitle, dominantPct, effectivePct,
-  parseClaudePlan, parseCodexPlan, pillLabel, planColor, resetLabel, restorePlanUsage,
+  antigravityPlanColor, claudeSubtitle, codexIsStale, codexResetsLabel, codexSubtitle, dominantPct, effectivePct,
+  parseAntigravityPlan, parseClaudePlan, parseCodexPlan, pillLabel, planColor, resetLabel, restorePlanUsage,
 } from "../src/core/plan.ts";
 import { emit } from "./tauri.mjs";
 import { registerHookHandlers } from "../src/island/hooks.ts";
 import {
-  claudeCompactPillVisible, claudePillVisible, codexPillVisible, openPlanColor, planCardOpen,
+  antigravityPillVisible, claudeCompactPillVisible, claudePillVisible, codexPillVisible, openPlanColor, planCardOpen,
 } from "../src/views/usage.ts";
+import { MachineVitalsTracker } from "../src/mochi/vitals.ts";
 import { DEFAULT_SETTINGS, State } from "../src/core/state.ts";
 
 const NOW = Date.UTC(2026, 9, 7, 12, 0, 0);
@@ -278,4 +279,46 @@ test("a status line call updates the numbers and nothing else, even when paused"
   // Without limits (API-key users) the last numbers stay.
   emit("hook", { hook_event_name: "StatusLine", session_id: "s1" });
   assert.equal(State.planUsage.fiveHour.usedPct, 42);
+});
+
+test("Antigravity plan parses, applies depletion colors, and shows in header when enabled", () => {
+  const parsed = parseAntigravityPlan({
+    fiveHour: { group: "Gemini Models", remainingPercent: 100, usedPercent: 0, resetText: "2026-12-04 02:36 IST", resetsAt: NOW + 3_600_000 },
+    sevenDay: { group: "Gemini Models", remainingPercent: 25, usedPercent: 75, resetText: "2026-12-09 17:58 IST", resetsAt: NOW + 86_400_000 },
+    updatedAt: NOW,
+  });
+  assert.ok(parsed);
+  assert.equal(parsed.fiveHour.usedPct, 0);
+  assert.equal(parsed.sevenDay.usedPct, 75);
+  assert.equal(pillLabel("Agy", parsed, NOW), "Agy 75%");
+  assert.equal(antigravityPlanColor(69), "#22C55E");
+  assert.equal(antigravityPlanColor(70), "#F59E0B");
+  assert.equal(antigravityPlanColor(90), "#F4505E");
+
+  State.view = "overview";
+  State.settings.showAntigravityPlanInNotch = true;
+  assert.equal(antigravityPillVisible(), true);
+  State.planDetailKind = "antigravity";
+  State.showingPlanDetail = true;
+  State.antigravityPlanUsage = {
+    ...parsed,
+    sevenDay: { ...parsed.sevenDay, resetsAt: Date.now() + 86_400_000 },
+  };
+  assert.equal(planCardOpen(), true);
+  assert.equal(openPlanColor(), "#F59E0B");
+});
+
+test("MachineVitals detects sustained CPU, memory pressure, low battery and work streaks", () => {
+  const tracker = new MachineVitalsTracker();
+  const base = { cpuPercent: 85, memoryPercent: 50, battery: { present: true, percent: 80, isCharging: false }, userIdleSeconds: 0 };
+  // First spike above 80% doesn't trigger stress yet.
+  assert.equal(tracker.evaluate(base, true, NOW).cpuStress, 0);
+  // Second consecutive reading >= 80% triggers stress + summary.
+  const second = tracker.evaluate({ ...base, memoryPercent: 92 }, true, NOW + 1500);
+  assert.ok(second.cpuStress > 0);
+  assert.ok(second.memoryStress > 0);
+  assert.equal(second.summary, "CPU 85% · RAM 92%");
+
+  for (let m = 0; m <= 120; m += 10) tracker.recordAgentWork(NOW + m * 60_000, 0);
+  assert.equal(tracker.evaluate({ cpuPercent: 10, memoryPercent: 40, battery: null, userIdleSeconds: 0 }, true, NOW + 2 * 3600 * 1000).tiredness, 0.7);
 });

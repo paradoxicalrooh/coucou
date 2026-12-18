@@ -13,6 +13,7 @@ export const KNOWN_AGENTS: Record<string, KnownAgent> = {
   codex: { name: "Codex", color: "#2DD4BF" },
   gemini: { name: "Gemini CLI", color: "#8AB4F8" },
   copilot: { name: "Copilot CLI", color: "#818CF8" },
+  vscode: { name: "VS Code Agent", color: "#3B82F6" },
   muse: { name: "Muse Code", color: "#38BDF8" },
   opencode: { name: "OpenCode", color: "#4ADE80" },
   amp: { name: "Amp", color: "#F59E0B" },

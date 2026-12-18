@@ -14,7 +14,8 @@ import { searchSettings, type SettingsSearchHit } from "./search";
 
 export type PageId =
   | "dictation" | "notes" | "insights" | "dictionary" | "snippets" | "styles" | "flowsettings"
-  | "general" | "pills" | "agents" | "chat" | "voice" | "integrations" | "phone" | "shortcuts"
+  | "general" | "pills" | "agents" | "chat" | "music" | "clipboard" | "notifications" | "focus" | "weather" | "capture" | "integrations" | "phone" | "shortcuts"
+  | "speech" | "voice" | "control"
   | "mailOverview" | "mailRules" | "mailBanned" | "mailVIP";
 
 interface PageDef {
@@ -40,10 +41,22 @@ export const NOTCH_PAGES: PageDef[] = [
   { id: "pills", icon: "grid", title: () => t("Active pills"), subtitle: () => t("The pills shown in the island, their order and their colours.") },
   { id: "agents", icon: "terminal", title: () => t("Agents"), subtitle: () => t("Claude Code, Codex and the other agents Mochi follows.") },
   { id: "chat", icon: "chat", title: () => t("Chat"), subtitle: () => t("The AI of the island's chat, with your own keys.") },
-  { id: "voice", icon: "wave", title: () => "OK Coucou" },
+  { id: "music", icon: "music", title: () => t("Music"), subtitle: () => t("Universal media controls, scroll volume, visualizer and live lyrics.") },
+  { id: "clipboard", icon: "clipboard", title: () => t("Clipboard"), subtitle: () => t("Daily clipboard history, quick keyboard search and ClipKeeper pins.") },
+  { id: "notifications", icon: "bell", title: () => t("Notifications"), subtitle: () => t("Windows toast banners, Bluetooth earbud battery alerts and sensor privacy dots.") },
+  { id: "focus", icon: "clock", title: () => t("Coucoudoro Focus"), subtitle: () => t("Work and break intervals, auto-start cycles and compact notch countdown.") },
+  { id: "weather", icon: "sun", title: () => t("Weather"), subtitle: () => t("Zero-key Open-Meteo conditions shown in the Bell hub.") },
+  { id: "capture", icon: "camera", title: () => t("Capture"), subtitle: () => t("Screenshots, area selection, FFmpeg screen recording and 30-day history.") },
   { id: "integrations", icon: "puzzle", title: () => t("Integrations"), subtitle: () => t("Stripe, GitHub, Vercel, n8n, Notion and the rest.") },
   { id: "phone", icon: "phone", title: () => t("Android phone"), subtitle: () => t("Your agents and their approvals on your Android phone, over your Wi-Fi.") },
   { id: "shortcuts", icon: "keyboard", title: () => t("Shortcuts"), subtitle: () => t("The keys that open the island and its actions.") },
+];
+
+/** Dedicated grouped menus for Speech STT, Live/Eloquent Voice, and Safe Desktop Control / MCP. */
+export const AI_CONTROL_PAGES: PageDef[] = [
+  { id: "speech", icon: "mic", title: () => t("Speech & STT") },
+  { id: "voice", icon: "wave", title: () => t("Voice & Live") },
+  { id: "control", icon: "sliders", title: () => t("Computer & MCP"), subtitle: () => t("Safe UI Automation, capture exclusion, kill-switch and stdio MCP.") },
 ];
 
 /** Mail (classic Outlook): Windows only, Linux has no Outlook. */
@@ -54,7 +67,7 @@ export const MAIL_PAGES: PageDef[] = [
   { id: "mailVIP", icon: "star", title: () => t("VIP") },
 ];
 
-const ALL = [...FLOW_PAGES, ...NOTCH_PAGES, ...MAIL_PAGES];
+const ALL = [...FLOW_PAGES, ...NOTCH_PAGES, ...AI_CONTROL_PAGES, ...MAIL_PAGES];
 
 /** What a page gets to draw itself and reach the rest of the window. */
 export interface HubContext {
@@ -83,7 +96,8 @@ const DEFAULT_STATUS: FlowStatus = {
   prefs: {
     enabled: false, key: "right_ctrl", keyCombo: [], edge: "bottom", hidePill: false, mic: "", keepDays: 30, cleanup: false,
     defaultStyle: "natural", summaryEngine: "claude", openAtLaunch: true, voice: false, voiceOutput: "system", voiceGender: "female", muteOthers: true,
-    oneTapHandsFree: false,
+    oneTapHandsFree: false, wakePhrase: "Minerva", wakeSensitivity: 0.5,
+    keepVoiceModelInMemory: false, voiceModelUnloadMinutes: 5,
   },
   models: { parakeet: { state: "missing" }, downloadMb: 700 },
   keys: "ok",
@@ -243,6 +257,7 @@ export async function startHub(root: HTMLElement, opts: HubOptions) {
   };
   group("Flow", FLOW_PAGES);
   const notchGroup = group(t("Notch"), NOTCH_PAGES);
+  const aiGroup = group(t("Voice & AI"), AI_CONTROL_PAGES);
   if (status.platform === "windows") group("Mail", MAIL_PAGES);
 
   function renderSearchResults() {
@@ -338,6 +353,7 @@ export async function startHub(root: HTMLElement, opts: HubOptions) {
         if (label) label.textContent = p.title();
       }
       notchGroup.textContent = t("Notch");
+      aiGroup.textContent = t("Voice & AI");
       drawStatus();
       void show(current);
     },

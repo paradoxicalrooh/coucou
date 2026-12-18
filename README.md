@@ -559,6 +559,7 @@ The macOS app is native Swift 6 / SwiftUI / AppKit with **zero third-party depen
 
 - A [Tauri 2](https://tauri.app) app (Rust + TypeScript): the island is a transparent, always-on-top window that never steals focus, Mochi is drawn in Canvas 2D with the same shapes, timings and sounds as on the Mac.
 - Claude Code hooks go through a tiny `coucou-hook.exe` and a named pipe; keys live in Windows Credential Manager.
+- Extended Windows capabilities include multi-IDE/agent support (**Antigravity** 5h/weekly usage & command approvals, **VS Code**, configurable terminal launcher), One UI 9 **Music** island with wave seekbar & lyrics, **Capture** screenshots & screen recording with 30-day history, **ClipKeeper** clipboard history, **Notifications** & **Coucoudoro** focus timer, **Machine Vitals**, **Bluetooth** battery alerts, custom characters (**Mochi**, **Visor**, ASCII Terminal theme), customizable wake-phrase **Voice & Bidirectional Live** (Parakeet, Whisper, BYOK Cloud STT, Gemini Live / OpenAI Realtime, Hindi TTS), separate searchable Chat/Voice/Computer-MCP models, and **Agentic PC Control (`Auto | Balanced | Strict`) + stdio MCP (`coucou.exe --mcp`)**.
 - Details and differences in [`windows/README.md`](windows/README.md).
 
 **Linux**

@@ -12,6 +12,7 @@ import {
   musicPlaying, spotifyPosition, volumeLevel, withPlaying,
 } from "../src/core/spotify.ts";
 import { BotEngine, danceTransform, stepDanceLevel } from "../src/mochi/engine.ts";
+import { activeLyricAt } from "../src/core/lyrics.ts";
 import { registerSpotifyHandlers } from "../src/island/spotify.ts";
 import { buildSpotifyCard, buildSpotifyPill } from "../src/views/spotify.ts";
 import { DEFAULT_SETTINGS, State } from "../src/core/state.ts";
@@ -301,4 +302,28 @@ test("the pill shows play/pause and next on hover, only with a track", () => {
   assert.equal(Spotify.state.playing, false);
   pill.el.fire("mouseleave");
   assert.ok(!pill.el.classList.contains("controls"));
+});
+
+test("activeLyricAt resolves synced lines and word-by-word timings", () => {
+  const lyrics = {
+    trackKey: "k1",
+    hasWordTimings: true,
+    plainLyrics: null,
+    lines: [
+      {
+        timeMs: 10_000,
+        text: "Hello world now",
+        words: [
+          { timeMs: 10_000, text: "Hello " },
+          { timeMs: 10_500, text: "world " },
+          { timeMs: 11_000, text: "now" },
+        ],
+      },
+      { timeMs: 15_000, text: "Second line", words: [] },
+    ],
+  };
+  assert.deepEqual(activeLyricAt(lyrics, 5_000), { lineIndex: -1, wordIndex: -1 });
+  assert.deepEqual(activeLyricAt(lyrics, 10_600), { lineIndex: 0, wordIndex: 1 });
+  assert.deepEqual(activeLyricAt(lyrics, 11_200), { lineIndex: 0, wordIndex: 2 });
+  assert.deepEqual(activeLyricAt(lyrics, 16_000), { lineIndex: 1, wordIndex: -1 });
 });

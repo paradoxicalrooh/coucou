@@ -13,6 +13,8 @@
 // speaks itself.
 
 pub mod brain;
+pub mod live;
+pub mod router;
 pub mod wake;
 
 use std::collections::HashMap;
@@ -23,7 +25,7 @@ use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::flow::pill;
 use crate::speech::{self, audio};
@@ -53,42 +55,158 @@ fn pending() -> &'static Mutex<HashMap<u64, mpsc::Sender<String>>> {
 }
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Whether « OK Coucou » can run: the voice model and a Claude key.
-pub fn requirements_met() -> bool {
-    speech::is_ready() && crate::secrets::present(crate::claude::KEY)
+/// Whether any supported chat provider (Anthropic, OpenAI, Google, OpenRouter) has a key.
+pub fn has_any_chat_key() -> bool {
+    crate::secrets::present(crate::claude::KEY)
+        || crate::openai_compat::PROVIDERS
+            .iter()
+            .any(|p| crate::secrets::present(p.key))
 }
 
-/// Starts or stops listening to follow the preference.
+/// True when any cloud key OR connected local server (Ollama / LM Studio / custom) is available.
+pub fn has_any_brain(app: &AppHandle) -> bool {
+    if has_any_chat_key() {
+        return true;
+    }
+    app.try_state::<crate::Shared>()
+        .map(|s| {
+            let g = s.settings.lock().unwrap();
+            !g.ollama_url.trim().is_empty()
+                || !g.lmstudio_url.trim().is_empty()
+                || !g.custom_url.trim().is_empty()
+        })
+        .unwrap_or(false)
+}
+
+/// Whether always-on Wake Voice can run (Privacy Guard: requires local STT + standard transport).
+pub fn wake_requirements_met(app: &AppHandle) -> bool {
+    let is_live = crate::flow::get(app)
+        .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
+    !is_live && speech::is_local_backend() && speech::is_ready() && has_any_brain(app)
+}
+
+/// Whether on-demand Voice Chat can run (supports local OR cloud BYOK STT, and standard OR Live transport).
+pub fn requirements_met_for_chat(app: &AppHandle) -> bool {
+    let is_live = crate::flow::get(app)
+        .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
+    if is_live {
+        return live::is_ready(app);
+    }
+    speech::is_ready() && has_any_brain(app)
+}
+
+/// Starts or stops always-on Wake listening (enforces Privacy Guard: local STT only).
 pub fn sync(app: &AppHandle) {
-    let wanted = crate::flow::get(app).is_some_and(|f| f.store.lock().unwrap().prefs.voice);
+    let (wanted, keep_mem) = crate::flow::get(app)
+        .map(|f| {
+            let p = &f.store.lock().unwrap().prefs;
+            (p.voice, p.keep_voice_model_in_memory)
+        })
+        .unwrap_or((false, false));
     let mut running = RUNNING.lock().unwrap();
-    match (wanted && requirements_met(), running.is_some()) {
+    match (wanted && wake_requirements_met(app), running.is_some()) {
         (true, false) => {
             let stop = Arc::new(AtomicBool::new(false));
             let app2 = app.clone();
             let stop2 = stop.clone();
-            std::thread::Builder::new().name("coucou-voice".into()).spawn(move || run(app2, stop2)).ok();
+            std::thread::Builder::new().name("coucou-voice".into()).spawn(move || run(app2, stop2, false)).ok();
             *running = Some(Running { stop });
             speech::preload();
-            crate::log::line("voice: « OK Coucou » listening");
+            crate::log::line("voice: « Wake Phrase » listening");
+        }
+        _ if wanted && running.is_none() && !wake_requirements_met(app) => {
+            let is_live = crate::flow::get(app)
+                .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
+            crate::log::line(format!(
+                "voice: wake listening paused (live={is_live}, local_stt={}, stt_ready={}, has_brain={})",
+                speech::is_local_backend(),
+                speech::is_ready(),
+                has_any_brain(app),
+            ));
         }
         (false, true) => {
             if let Some(r) = running.take() {
                 r.stop.store(true, Ordering::Relaxed);
             }
             let dictation = crate::flow::get(app).is_some_and(|f| f.store.lock().unwrap().prefs.enabled);
-            if !dictation && !crate::notes::is_recording(app) {
+            if !dictation
+                && (!keep_mem || !speech::is_local_backend())
+                && !push_chat_active()
+                && !crate::notes::is_recording(app)
+            {
                 speech::unload();
             }
-            crate::log::line("voice: « OK Coucou » off");
+            crate::log::line("voice: « Wake Phrase » off");
         }
         _ => {}
     }
 }
 
-/// « OK Coucou » is listening (the voice model stays loaded).
+static PUSH_CHAT: Mutex<Option<Running>> = Mutex::new(None);
+
+fn push_chat_active() -> bool {
+    PUSH_CHAT.lock().unwrap().is_some()
+}
+
+/// On-demand Voice Chat active or Wake Voice listening (keeps model in memory while active).
 pub fn is_listening() -> bool {
-    RUNNING.lock().unwrap().is_some()
+    RUNNING.lock().unwrap().is_some() || push_chat_active()
+}
+
+#[tauri::command]
+pub fn voice_chat_active() -> bool {
+    push_chat_active()
+}
+
+#[tauri::command]
+pub fn voice_chat_toggle(app: AppHandle) -> bool {
+    let mut guard = PUSH_CHAT.lock().unwrap();
+    if let Some(r) = guard.take() {
+        r.stop.store(true, Ordering::Relaxed);
+        let _ = app.emit("voice-chat-state", false);
+        return false;
+    }
+    if !requirements_met_for_chat(&app) {
+        let is_live = crate::flow::get(&app)
+            .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
+        let msg = if is_live {
+            crate::i18n::t("Add your Live or Google/OpenAI API key in Voice & Live settings.")
+        } else {
+            crate::i18n::t("Set up Speech & STT and an AI key in Voice & AI settings first.")
+        };
+        show(&app, Some(VoiceView {
+            phase: "speaking".into(),
+            heard: crate::i18n::t("Voice Chat"),
+            answer: msg,
+        }));
+        let app2 = app.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(4));
+            show(&app2, None);
+        });
+        let _ = app.emit("voice-chat-state", false);
+        return false;
+    }
+    let is_live = crate::flow::get(&app)
+        .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
+    let stop = Arc::new(AtomicBool::new(false));
+    let app2 = app.clone();
+    let stop2 = stop.clone();
+    std::thread::Builder::new()
+        .name(if is_live { "coucou-voice-live".into() } else { "coucou-voice-chat".into() })
+        .spawn(move || {
+            if is_live {
+                live::run(app2.clone(), stop2);
+            } else {
+                run(app2.clone(), stop2, true);
+            }
+            *PUSH_CHAT.lock().unwrap() = None;
+            let _ = app2.emit("voice-chat-state", false);
+        })
+        .ok();
+    *guard = Some(Running { stop });
+    let _ = app.emit("voice-chat-state", true);
+    true
 }
 
 /// Starts again on another microphone.
@@ -112,7 +230,15 @@ enum Mode {
     FollowUp { until: Instant },
 }
 
-fn run(app: AppHandle, stop: Arc<AtomicBool>) {
+fn rms_energy(samples: &[f32]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
     let mic = crate::flow::get(&app).map(|f| f.store.lock().unwrap().prefs.mic.clone()).unwrap_or_default();
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let capture = audio::Capture::start(audio::Source::Mic(if mic.is_empty() { None } else { Some(mic) }), move |s| {
@@ -122,74 +248,144 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>) {
         Ok(c) => c,
         Err(err) => {
             crate::log::line(format!("voice: microphone: {err}"));
-            *RUNNING.lock().unwrap() = None;
+            if !push_once {
+                *RUNNING.lock().unwrap() = None;
+            }
             return;
         }
     };
+    let session_timeout = crate::flow::get(&app)
+        .map(|f| {
+            let mins = f.store.lock().unwrap().prefs.voice_model_unload_minutes.clamp(1, 60);
+            Duration::from_secs(u64::from(mins) * 60)
+        })
+        .unwrap_or_else(|| Duration::from_secs(300));
     let mut vad = wake::Vad::default();
-    let mut mode = Mode::Wake;
+    let mut mode = if push_once {
+        show(&app, Some(VoiceView { phase: "listening".into(), heard: String::new(), answer: String::new() }));
+        vad.hangover = 25;
+        Mode::Command { text: String::new(), until: Instant::now() + session_timeout }
+    } else {
+        vad.hangover = 15;
+        Mode::Wake
+    };
     let mut brain = brain::Brain::default();
     let mut hide_at: Option<Instant> = None;
-    // Silence for the question that follows « OK Coucou » (flow/hush.rs).
     let mut hush: Option<crate::flow::hush::Guard> = None;
     let quiet = || crate::flow::get(&app).is_some_and(|f| f.store.lock().unwrap().prefs.mute_others);
+
+    // Separate transcription worker so WASAPI audio chunks are ALWAYS drained immediately
+    // without causing "audio: A buffer underrun or overrun occurred." during Parakeet decode.
+    let (seg_tx, seg_rx) = mpsc::sync_channel::<Vec<f32>>(1);
+    let (txt_tx, txt_rx) = mpsc::channel::<String>();
+    let stop_worker = stop.clone();
+    std::thread::Builder::new()
+        .name("coucou-voice-asr".into())
+        .spawn(move || {
+            while !stop_worker.load(Ordering::Relaxed) {
+                match seg_rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(segment) => {
+                        if let Some(t) = speech::transcribe(&segment) {
+                            let text = t.text.trim().to_string();
+                            if !text.is_empty() {
+                                let _ = txt_tx.send(text);
+                            }
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+        })
+        .ok();
+
     while !stop.load(Ordering::Relaxed) {
-        // Listening for a question or an answer: the other apps are quiet.
         let asking = matches!(mode, Mode::Command { .. } | Mode::FollowUp { .. });
         if asking && hush.is_none() {
             hush = crate::flow::hush::hush(quiet());
         } else if !asking {
             hush = None;
         }
-        let chunk = match rx.recv_timeout(Duration::from_millis(300)) {
+        let chunk = match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(c) => Some(c),
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let now = Instant::now();
-        // The pill's last answer goes away after a while.
         if hide_at.is_some_and(|t| now > t) {
             hide_at = None;
             show(&app, None);
+            if push_once {
+                break;
+            }
         }
         match &mode {
             Mode::Command { until, .. } | Mode::FollowUp { until } if now > *until => {
+                if push_once {
+                    show(&app, None);
+                    break;
+                }
                 mode = Mode::Wake;
                 vad.hangover = 25;
                 show(&app, None);
             }
             _ => {}
         }
-        // Dictation and calls have the microphone: Coucou doesn't listen meanwhile.
         if pill::dictating(&app) || crate::notes::is_recording(&app) {
             vad.reset();
+            while txt_rx.try_recv().is_ok() {}
             continue;
         }
-        let Some(chunk) = chunk else { continue };
-        for segment in vad.feed(&chunk) {
-            if segment.len() < speech::SAMPLE_RATE as usize * 35 / 100 {
-                continue;
+        if let Some(chunk) = chunk {
+            // Drain any extra queued mic chunks immediately before feeding VAD
+            let mut batch = vec![chunk];
+            while let Ok(more) = rx.try_recv() {
+                batch.push(more);
             }
-            let Some(heard) = speech::transcribe(&segment).map(|t| t.text.trim().to_string()) else { continue };
-            if heard.is_empty() {
-                continue;
+            let wake_sens = crate::flow::get(&app)
+                .map(|f| f.store.lock().unwrap().prefs.wake_sensitivity)
+                .unwrap_or(0.5);
+            vad.sensitivity = wake_sens;
+            for ch in batch {
+                for segment in vad.feed(&ch) {
+                    if segment.len() < speech::SAMPLE_RATE as usize * 35 / 100 {
+                        continue;
+                    }
+                    // Skip near-silent segments to prevent idle CPU spikes, while keeping quiet laptop mics audible
+                    // (trailing VAD hangover silence dilutes whole-segment RMS).
+                    if matches!(mode, Mode::Wake) && rms_energy(&segment) < 0.0012 {
+                        continue;
+                    }
+                    let _ = seg_tx.try_send(segment);
+                }
             }
+        }
+        while let Ok(heard) = txt_rx.try_recv() {
+            let wake_phrase = crate::flow::get(&app)
+                .map(|f| f.store.lock().unwrap().prefs.wake_phrase.clone())
+                .unwrap_or_else(|| "Minerva".into());
             let question = match &mut mode {
-                Mode::Wake => match wake::after_wake(&heard) {
+                Mode::Wake => match wake::after_wake_phrase(&heard, &wake_phrase) {
                     Some(rest) => {
-                        crate::log::line("voice: « OK Coucou » heard");
+                        crate::log::line(format!("voice: « {wake_phrase} » heard"));
+                        let _ = app.emit(
+                            "coucou://wake-word-detected",
+                            json!({ "phrase": wake_phrase, "heard": heard }),
+                        );
                         hide_at = None;
                         if crate::flow::text::word_count(&rest) >= 2 {
                             Some(rest)
                         } else {
                             show(&app, Some(VoiceView { phase: "listening".into(), heard: rest.clone(), answer: String::new() }));
                             mode = Mode::Command { text: rest, until: now + Duration::from_secs(7) };
-                            // A question may come with pauses in it.
                             vad.hangover = 40;
                             None
                         }
                     }
-                    None => None,
+                    None => {
+                        crate::log::line(format!("voice: wake heard « {heard} » (waiting for « {wake_phrase} »)"));
+                        None
+                    }
                 },
                 Mode::Command { text, .. } => {
                     let full = format!("{text} {heard}").trim().to_string();
@@ -198,29 +394,44 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>) {
                 Mode::FollowUp { .. } => Some(heard),
             };
             let Some(question) = question else { continue };
-            mode = Mode::Wake;
-            vad.hangover = 25;
+            mode = if push_once {
+                Mode::FollowUp { until: Instant::now() + session_timeout }
+            } else {
+                Mode::Wake
+            };
+            vad.hangover = if push_once { 25 } else { 15 };
             show(&app, Some(VoiceView { phase: "thinking".into(), heard: question.clone(), answer: String::new() }));
             let reply = brain.respond(&app, &question);
             let answer = reply.as_ref().map(|r| r.text.clone()).unwrap_or_default();
             if answer.is_empty() {
                 let done = reply.is_some_and(|r| r.acted);
+                let msg = if done { "✓".into() } else { crate::i18n::t("Coucou couldn't answer: check your AI provider or key in Settings → Chat.") };
                 show(&app, Some(VoiceView {
-                    phase: "speaking".into(),
+                    phase: if push_once { "listening".into() } else { "speaking".into() },
                     heard: question,
-                    answer: if done { "✓".into() } else { crate::i18n::t("Coucou couldn't answer: check your Claude key in Notch → Chat.") },
+                    answer: msg,
                 }));
-                hide_at = Some(Instant::now() + Duration::from_secs(5));
+                if push_once {
+                    mode = Mode::FollowUp { until: Instant::now() + session_timeout };
+                    vad.hangover = 25;
+                } else {
+                    hide_at = Some(Instant::now() + Duration::from_secs(5));
+                }
                 continue;
             }
             show(&app, Some(VoiceView { phase: "speaking".into(), heard: question.clone(), answer: answer.clone() }));
             speak(&app, &answer);
             vad.reset();
-            // Drop what the microphone heard of Coucou's own voice.
             while rx.try_recv().is_ok() {}
-            if answer.trim_end().ends_with('?') {
-                mode = Mode::FollowUp { until: Instant::now() + Duration::from_secs(8) };
-                vad.hangover = 40;
+            while txt_rx.try_recv().is_ok() {}
+            if push_once {
+                // Keep Voice Chat listening continuously until the user toggles it off or the inactivity limit elapses.
+                mode = Mode::FollowUp { until: Instant::now() + session_timeout };
+                vad.hangover = 25;
+                show(&app, Some(VoiceView { phase: "listening".into(), heard: String::new(), answer }));
+            } else if answer.trim_end().ends_with('?') {
+                mode = Mode::FollowUp { until: Instant::now() + Duration::from_secs(12) };
+                vad.hangover = 25;
                 show(&app, Some(VoiceView { phase: "listening".into(), heard: String::new(), answer }));
             } else {
                 hide_at = Some(Instant::now() + Duration::from_secs(6));
@@ -387,6 +598,9 @@ pub fn run_tool(app: &AppHandle, name: &str, input: &Value) -> (String, bool) {
             let acted = input["action"].as_str() != Some("list") && !answer.contains("unknown");
             (answer, acted)
         }
+        "desktop_ui_tree" => crate::desktop_control::tool_ui_tree(),
+        "desktop_screenshot" => crate::desktop_control::tool_screenshot(app),
+        "desktop_action" => crate::desktop_control::tool_action(app, input),
         "service_info" => (ask_island(app, "info", json!({})).unwrap_or_else(|| "no data".into()), false),
         "music" => music(app, input),
         "open_app" => open_app(input["name"].as_str().unwrap_or("")),

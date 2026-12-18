@@ -1,36 +1,161 @@
-// The clean-up of Flow dictation: Claude removes the "um", the repeats and the
-// corrections said on the way ("at 3, no, at 4" → "at 4"), fixes the
-// punctuation and writes in the app's style. Only when it is turned on in the
-// Coucou window and a Claude key is set, or else Claude Code is installed; the
-// text (never the audio) then goes to Anthropic with that key or through the
-// user's own Claude Code, and nowhere else. Any problem (no network, slow
-// answer, odd reply) and the words are pasted as they were heard. Port of
-// FlowCleanup.swift.
+// Flow clean-up & Eloquent-style voice rewriting: removes "um", repeats, and
+// self-corrections ("at 3, no, at 4" → "at 4"), fixes punctuation, and adapts
+// to the active app's tone. Supports local Ollama/LM Studio/custom (e.g. local Gemma),
+// OpenAI, Google Gemini, OpenRouter, or Claude — never hardcoded to Claude alone.
 
 use std::time::Duration;
 
+use tauri::{AppHandle, Manager};
+
 use super::store::Style;
 use super::text;
+use crate::{local_chat, openai_compat, secrets, settings::Settings, Shared};
 
 pub const MODEL: &str = "claude-haiku-4-5";
 /// Past this, the words are pasted as heard rather than keeping you waiting.
-const TIMEOUT: Duration = Duration::from_secs(4);
-/// Claude Code takes a couple of seconds just to start.
-const RELAY_TIMEOUT: Duration = Duration::from_secs(10);
+const TIMEOUT: Duration = Duration::from_secs(6);
+/// Local Ollama / Claude Code CLI takes a moment on cold starts.
+const LOCAL_TIMEOUT: Duration = Duration::from_secs(12);
 
-pub fn has_key() -> bool {
-    crate::claude::ready()
+#[derive(Clone, Debug, PartialEq)]
+pub enum CleanupTarget {
+    Anthropic(String),
+    CloudCompat { provider: String, model: String },
+    Local { server_id: String, model: String },
 }
 
-pub async fn clean(raw: &str, style: Style, app: Option<&str>, words: &[String]) -> String {
-    if style == Style::Verbatim || text::word_count(raw) < 3 || !has_key() {
+pub fn resolve_target(settings: &Settings, override_provider: &str, override_model: &str) -> Option<CleanupTarget> {
+    let pick_provider = if override_provider.trim().is_empty() {
+        settings.chat_provider.as_str()
+    } else {
+        override_provider.trim()
+    };
+
+    let model_for = |pid: &str| -> String {
+        if !override_model.trim().is_empty() {
+            return override_model.trim().to_string();
+        }
+        if pid == "anthropic" {
+            MODEL.to_string()
+        } else {
+            settings.chat_models.get(pid).cloned().unwrap_or_default()
+        }
+    };
+
+    // 1. Requested provider first (when ready)
+    match pick_provider {
+        "ollama" | "lmstudio" | "custom" => {
+            if let Some(s) = local_chat::server(settings, pick_provider) {
+                if !s.url.trim().is_empty() {
+                    return Some(CleanupTarget::Local {
+                        server_id: pick_provider.into(),
+                        model: model_for(pick_provider),
+                    });
+                }
+            }
+        }
+        "openai" | "google" | "openrouter" => {
+            if let Some(p) = openai_compat::provider(pick_provider) {
+                if secrets::present(p.key) {
+                    return Some(CleanupTarget::CloudCompat {
+                        provider: pick_provider.into(),
+                        model: model_for(pick_provider),
+                    });
+                }
+            }
+        }
+        "anthropic" => {
+            if crate::claude::ready() {
+                return Some(CleanupTarget::Anthropic(model_for("anthropic")));
+            }
+        }
+        _ => {}
+    }
+
+    // 2. If the selected provider wasn't explicitly locked or isn't ready, try any available backend
+    if override_provider.trim().is_empty() {
+        if crate::claude::ready() {
+            return Some(CleanupTarget::Anthropic(MODEL.into()));
+        }
+        for p in openai_compat::PROVIDERS {
+            if secrets::present(p.key) {
+                return Some(CleanupTarget::CloudCompat {
+                    provider: p.id.into(),
+                    model: settings.chat_models.get(p.id).cloned().unwrap_or_default(),
+                });
+            }
+        }
+        for sid in ["ollama", "lmstudio", "custom"] {
+            if let Some(s) = local_chat::server(settings, sid) {
+                if !s.url.trim().is_empty() {
+                    return Some(CleanupTarget::Local {
+                        server_id: sid.into(),
+                        model: settings.chat_models.get(sid).cloned().unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+
+    None
+}
+
+pub fn has_key() -> bool {
+    if crate::claude::ready() {
+        return true;
+    }
+    openai_compat::PROVIDERS.iter().any(|p| secrets::present(p.key))
+}
+
+pub fn is_ready(app: &AppHandle, override_provider: &str, override_model: &str) -> bool {
+    if let Some(shared) = app.try_state::<Shared>() {
+        let s = shared.settings.lock().unwrap().clone();
+        return resolve_target(&s, override_provider, override_model).is_some();
+    }
+    has_key()
+}
+
+pub async fn clean_for(
+    app: &AppHandle,
+    override_provider: &str,
+    override_model: &str,
+    raw: &str,
+    style: Style,
+    app_name: Option<&str>,
+    words: &[String],
+) -> String {
+    if style == Style::Verbatim || text::word_count(raw) < 3 {
         return raw.to_string();
     }
+    let settings = app
+        .try_state::<Shared>()
+        .map(|s| s.settings.lock().unwrap().clone())
+        .unwrap_or_default();
+    let Some(target) = resolve_target(&settings, override_provider, override_model) else {
+        return raw.to_string();
+    };
+    let sys = system(style, app_name, words);
     let user = format!("<dictation>\n{raw}\n</dictation>");
-    let timeout = if crate::claude::uses_relay() { RELAY_TIMEOUT } else { TIMEOUT };
-    match crate::claude::complete(MODEL, &system(style, app, words), &user, 2048, timeout).await {
-        Ok(reply) => {
-            let cleaned = reply.replace("<dictation>", "").replace("</dictation>", "").trim().to_string();
+    let reply = match target {
+        CleanupTarget::Anthropic(model) => {
+            let timeout = if crate::claude::uses_relay() { LOCAL_TIMEOUT } else { TIMEOUT };
+            crate::claude::complete(&model, &sys, &user, 2048, timeout).await
+        }
+        CleanupTarget::CloudCompat { provider, model } => {
+            openai_compat::complete_once(&provider, &model, &sys, &user, 2048, TIMEOUT).await
+        }
+        CleanupTarget::Local { server_id, model } => match local_chat::server(&settings, &server_id) {
+            Some(srv) => local_chat::complete_once(&srv, &model, &sys, &user, 2048, LOCAL_TIMEOUT).await,
+            None => Err("local server disconnected".into()),
+        },
+    };
+    match reply {
+        Ok(text) => {
+            let cleaned = local_chat::filter_thinking_blocks(&text)
+                .replace("<dictation>", "")
+                .replace("</dictation>", "")
+                .trim()
+                .to_string();
             if plausible(&cleaned, raw) {
                 cleaned
             } else {
@@ -42,6 +167,42 @@ pub async fn clean(raw: &str, style: Style, app: Option<&str>, words: &[String])
             raw.to_string()
         }
     }
+}
+
+/// Eloquent-style Voice Edit: rewrites existing text using a spoken instruction
+/// via the configured clean-up provider (offline Ollama/Gemma or cloud).
+pub async fn voice_edit_text(
+    app: &AppHandle,
+    override_provider: &str,
+    override_model: &str,
+    source_text: &str,
+    instruction: &str,
+) -> Result<String, String> {
+    let settings = app
+        .try_state::<Shared>()
+        .map(|s| s.settings.lock().unwrap().clone())
+        .unwrap_or_default();
+    let target = resolve_target(&settings, override_provider, override_model)
+        .ok_or_else(|| crate::i18n::t("Configure an AI provider in Settings → Chat or connect Ollama first."))?;
+    let sys = "You rewrite text according to the user's spoken instruction. \
+               Return only the rewritten text, preserving the original meaning and facts without preamble or quotes.";
+    let user = format!("Instruction: {instruction}\n\n<source>\n{source_text}\n</source>");
+    let out = match target {
+        CleanupTarget::Anthropic(model) => crate::claude::complete(&model, sys, &user, 2048, LOCAL_TIMEOUT).await?,
+        CleanupTarget::CloudCompat { provider, model } => {
+            openai_compat::complete_once(&provider, &model, sys, &user, 2048, LOCAL_TIMEOUT).await?
+        }
+        CleanupTarget::Local { server_id, model } => {
+            let srv = local_chat::server(&settings, &server_id)
+                .ok_or_else(|| "local server disconnected".to_string())?;
+            local_chat::complete_once(&srv, &model, sys, &user, 2048, LOCAL_TIMEOUT).await?
+        }
+    };
+    Ok(local_chat::filter_thinking_blocks(&out)
+        .replace("<source>", "")
+        .replace("</source>", "")
+        .trim()
+        .to_string())
 }
 
 /// A reply that is empty, or much longer or shorter than what was said, is not

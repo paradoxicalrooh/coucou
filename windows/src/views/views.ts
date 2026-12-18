@@ -14,7 +14,8 @@ import { renderIntegrationCard, type IntegrationCardHooks } from "./integrations
 import { highlightRow, listRows, openRow } from "./github";
 import { pillDefinition, sessionSubtitle } from "../core/pills";
 import {
-  PlanCard, buildPlanPill, claudePillVisible, codexPillVisible, planCardOpen, refreshCodexPlanUsage,
+  PlanCard, antigravityPillVisible, buildPlanPill, claudePillVisible, codexPillVisible,
+  planCardOpen, refreshAntigravityPlanUsage, refreshCodexPlanUsage,
 } from "./usage";
 import { buildDiffCard } from "./diff";
 import { lastTextStep } from "../core/diff";
@@ -24,6 +25,11 @@ import { buildWardrobe } from "./wardrobe";
 import { buildUpdate } from "./update";
 import { buildWhatsNew } from "./whatsnew";
 import { buildLaunch } from "./launch";
+import { buildMusicView } from "./music";
+import { buildClipboardView } from "./clipboard";
+import { buildBellView } from "./bell";
+import { buildCaptureView } from "./capture";
+import { terminalAgentLabel } from "../core/launch";
 import { buildSpotifyCard, buildSpotifyPill, type SpotifyPillHost } from "./spotify";
 import { SPOTIFY_ID } from "../core/spotify";
 import { buildWhatsAppCard } from "./whatsapp";
@@ -129,6 +135,26 @@ export function buildHeader(actions: ViewActions): ViewHost {
     { class: "tab", title: tl("New Claude Code session"), onclick: () => go("launch") },
     svg(ICONS.terminal, 17, { stroke: 1.7 }),
   );
+  const tabMusic = h(
+    "button",
+    { class: "tab", title: tl("Music"), onclick: () => go("music") },
+    svg(ICONS.musicNote, 16),
+  );
+  const tabClipboard = h(
+    "button",
+    { class: "tab", title: tl("Clipboard"), onclick: () => go("clipboard") },
+    svg(ICONS.clipboard, 16),
+  );
+  const tabBell = h(
+    "button",
+    { class: "tab", title: tl("Notifications & Focus"), onclick: () => go("bell") },
+    svg(ICONS.bell, 16),
+  );
+  const tabCapture = h(
+    "button",
+    { class: "tab", title: tl("Capture"), onclick: () => go("capture") },
+    svg(ICONS.camera, 16),
+  );
 
   const gearBtn = h("button", { title: tl("Settings"), onclick: () => go("settings") }, svg(ICONS.gearLine, 18, { stroke: 1.6 }));
   const soundBtn = h("button", { title: tl("Mute"), onclick: () => actions.toggleSound() }, svg(ICONS.speakerLine, 18, { stroke: 1.6 }));
@@ -136,10 +162,16 @@ export function buildHeader(actions: ViewActions): ViewHost {
   // Mac's ✕). A card waiting for an answer keeps the island open: no ✕ then.
   const closeBtn = h("button", { class: "close", title: tl("Close"), onclick: () => actions.collapse() }, svg(ICONS.xmark, 17));
   // Plan usage pills (off by default): before the gear, Claude first, as on the Mac.
-  const claudePill = buildPlanPill(false);
-  const codexPill = buildPlanPill(true);
-  const planPills = h("div", { class: "plan-pills" }, claudePill.el, codexPill.el);
+  const claudePill = buildPlanPill("claude");
+  const codexPill = buildPlanPill("codex");
+  const agyPill = buildPlanPill("antigravity");
+  const planPills = h("div", { class: "plan-pills" }, claudePill.el, codexPill.el, agyPill.el);
+  const camLed = h("span", { class: "priv-dot cam" });
+  const micLed = h("span", { class: "priv-dot mic" });
+  const locLed = h("span", { class: "priv-dot loc" });
+  const privacyDots = h("div", { class: "privacy-dots" }, camLed, micLed, locLed);
   let codexShown = false;
+  let agyShown = false;
 
   function go(v: IslandViewName) {
     actions.blip();
@@ -149,8 +181,8 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const el = h(
     "div",
     { id: "header" },
-    h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch),
-    h("div", { class: "header-actions" }, planPills, gearBtn, soundBtn, closeBtn),
+    h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch, tabMusic, tabClipboard, tabBell, tabCapture),
+    h("div", { class: "header-actions" }, privacyDots, planPills, gearBtn, soundBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
 
@@ -162,12 +194,33 @@ export function buildHeader(actions: ViewActions): ViewHost {
       tabChat.classList.toggle("on", v === "prompt");
       tabDrop.classList.toggle("on", v === "upload");
       tabLaunch.classList.toggle("on", v === "launch");
+      tabMusic.classList.toggle("on", v === "music");
+      tabMusic.style.display = State.settings.music.enabled ? "" : "none";
+      tabClipboard.classList.toggle("on", v === "clipboard");
+      tabClipboard.style.display = State.settings.clipboard.enabled ? "" : "none";
+      tabBell.classList.toggle("on", v === "bell");
+      tabBell.style.display = State.settings.bell.enabled ? "" : "none";
+      tabCapture.classList.toggle("on", v === "capture");
+      tabCapture.style.display = State.settings.capture.enabled ? "" : "none";
+      const termAgent = terminalAgentLabel(State.settings);
+      tabLaunch.title = termAgent.id === "claude"
+        ? t("New Claude Code session")
+        : t("New {agent} session", { agent: termAgent.name });
       gearBtn.classList.toggle("on", v === "settings");
       clear(gearBtn);
       gearBtn.append(v === "settings" ? svg(ICONS.gearFill, 18) : svg(ICONS.gearLine, 18, { stroke: 1.6 }));
       clear(soundBtn);
       soundBtn.append(svg(State.settings.soundEnabled ? ICONS.speakerLine : ICONS.speakerSlashLine, 18, { stroke: 1.6 }));
       closeBtn.style.display = State.pendingApproval ? "none" : "";
+      const p = State.privacyIndicators;
+      const showPriv = State.settings.bell.showPrivacyIndicators && (p.cameraActive || p.micActive || p.locationActive);
+      privacyDots.style.display = showPriv ? "inline-flex" : "none";
+      camLed.style.display = p.cameraActive ? "" : "none";
+      camLed.title = p.cameraActive ? `${t("Camera")}: ${p.cameraApps.join(", ")}` : "";
+      micLed.style.display = p.micActive ? "" : "none";
+      micLed.title = p.micActive ? `${t("Microphone")}: ${p.micApps.join(", ")}` : "";
+      locLed.style.display = p.locationActive ? "" : "none";
+      locLed.title = p.locationActive ? `${t("Location")}: ${p.locationApps.join(", ")}` : "";
       syncPlanPills();
       el.style.opacity = v === "confused" ? "0" : "1";
     },
@@ -176,17 +229,24 @@ export function buildHeader(actions: ViewActions): ViewHost {
   function syncPlanPills() {
     const claudeOn = claudePillVisible();
     const codexOn = codexPillVisible();
+    const agyOn = antigravityPillVisible();
     claudePill.el.style.display = claudeOn ? "" : "none";
     codexPill.el.style.display = codexOn ? "" : "none";
-    planPills.classList.toggle("on", claudeOn || codexOn);
-    // Both pills: the right side tightens so it still clears the screen edge.
-    headerActions.classList.toggle("both-plans", claudeOn && codexOn);
+    agyPill.el.style.display = agyOn ? "" : "none";
+    const count = (claudeOn ? 1 : 0) + (codexOn ? 1 : 0) + (agyOn ? 1 : 0);
+    planPills.classList.toggle("on", count > 0);
+    // Multiple pills: the right side tightens so it still clears the screen edge.
+    headerActions.classList.toggle("both-plans", count >= 2);
     if (claudeOn) claudePill.sync();
     if (codexOn) codexPill.sync();
-    // Codex is asked when its pill comes into view (stale answers only).
-    const shown = codexOn && State.mode === "expanded";
-    if (shown && !codexShown) refreshCodexPlanUsage();
-    codexShown = shown;
+    if (agyOn) agyPill.sync();
+    // Codex & Antigravity are asked when their pill comes into view (stale answers only).
+    const cShown = codexOn && State.mode === "expanded";
+    if (cShown && !codexShown) refreshCodexPlanUsage();
+    codexShown = cShown;
+    const aShown = agyOn && State.mode === "expanded";
+    if (aShown && !agyShown) refreshAntigravityPlanUsage();
+    agyShown = aShown;
   }
 }
 
@@ -232,9 +292,21 @@ function buildOverview(actions: ViewActions): ViewHost {
     holdOpen: (on) => actions.holdOpen(on),
   });
 
+  const statsBar = h("div", { class: "sys-stats-bar" });
+  const homePriv = h(
+    "div",
+    { class: "privacy-dots home-privacy-dots" },
+    h("span", { class: "priv-dot cam", title: tl("Camera active") }),
+    h("span", { class: "priv-dot mic", title: tl("Microphone active") }),
+    h("span", { class: "priv-dot loc", title: tl("Location active") }),
+  );
   const el = h("div", { class: "view overview" },
-    h("div", { class: "left" }, left),
-    h("div", { class: "right" }, right),
+    homePriv,
+    h("div", { class: "overview-cols" },
+      h("div", { class: "left" }, left),
+      h("div", { class: "right" }, right),
+    ),
+    statsBar,
   );
 
   let pillIds = "";
@@ -455,8 +527,67 @@ function buildOverview(actions: ViewActions): ViewHost {
         pruneMiniBots();
       }
       spotifyPill?.sync();
+      syncStatsBar(statsBar);
+      const priv = State.privacyIndicators;
+      const privOn = State.settings.bell.showPrivacyIndicators && (priv.cameraActive || priv.micActive || priv.locationActive);
+      homePriv.style.display = privOn ? "inline-flex" : "none";
+      const dots = homePriv.children;
+      if (dots[0] instanceof HTMLElement) dots[0].style.display = priv.cameraActive ? "" : "none";
+      if (dots[1] instanceof HTMLElement) dots[1].style.display = priv.micActive ? "" : "none";
+      if (dots[2] instanceof HTMLElement) dots[2].style.display = priv.locationActive ? "" : "none";
     },
   };
+}
+
+function fmtSpeed(bps: number): string {
+  if (!Number.isFinite(bps) || bps < 1024) return `${Math.round(Math.max(0, bps))}B`;
+  if (bps < 1024 * 1024) return `${Math.round(bps / 1024)}K`;
+  return `${(bps / (1024 * 1024)).toFixed(1)}M`;
+}
+
+function fmtUptime(secs: number): string {
+  const s = Math.max(0, Math.floor(secs));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+function syncStatsBar(bar: HTMLElement) {
+  const show = State.settings.showSystemStatsInHome;
+  bar.style.display = show ? "flex" : "none";
+  if (!show) return;
+  const s = State.systemStats;
+  clear(bar);
+  if (!s) {
+    bar.append(h("span", { class: "sys-stat dim", text: t("Reading system stats…") }));
+    return;
+  }
+  const disk = s.disks[0];
+  const cpuTone = s.cpuPercent >= 90 ? "crit" : s.cpuPercent >= 70 ? "warn" : "";
+  const ramTone = s.memoryPercent >= 90 ? "crit" : s.memoryPercent >= 80 ? "warn" : "";
+  const items: HTMLElement[] = [
+    h("span", { class: `sys-stat ${cpuTone}`, text: `CPU ${Math.round(s.cpuPercent)}%` }),
+    h("span", {
+      class: `sys-stat ${ramTone}`,
+      text: `RAM ${s.memoryUsedGb.toFixed(1)}/${Math.round(s.memoryTotalGb)}G`,
+    }),
+    h("span", { class: "sys-stat", text: `↓${fmtSpeed(s.netDownBps)} ↑${fmtSpeed(s.netUpBps)}` }),
+  ];
+  if (disk) {
+    items.push(h("span", { class: "sys-stat", text: `${disk.mount.replace(/\\$/, "")} ${Math.round(disk.usedPercent)}%` }));
+  }
+  if (s.battery?.present) {
+    const batTone = !s.battery.isCharging && s.battery.percent < 20 ? "crit" : "";
+    items.push(h("span", {
+      class: `sys-stat ${batTone}`,
+      text: `${s.battery.isCharging ? "⚡" : ""}${s.battery.percent}%`,
+    }));
+  }
+  items.push(h("span", { class: "sys-stat dim", text: `Up ${fmtUptime(s.uptimeSeconds)}` }));
+  bar.append(...items);
 }
 
 /**
@@ -882,6 +1013,10 @@ export function buildViews(
   map.set("update", buildUpdate());
   map.set("whatsNew", buildWhatsNew());
   map.set("launch", buildLaunch(actions));
+  map.set("music", buildMusicView());
+  map.set("clipboard", buildClipboardView(actions));
+  map.set("bell", buildBellView(actions));
+  map.set("capture", buildCaptureView(actions));
   // Not in the Windows v1: sending a file by email, window attach + web result.
   map.set("mail", buildPlaceholder(tl("Sending by email isn't in this version."), ""));
   map.set("searching", buildPlaceholder(tl("Claude is searching…"), ""));

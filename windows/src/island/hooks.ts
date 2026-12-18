@@ -16,6 +16,7 @@ import { parseClaudePlan, restorePlanUsage } from "../core/plan";
 import { setClaudePlanUsage, storedClaudePlanUsage } from "../views/usage";
 import { N_, t } from "../i18n/i18n";
 import { Launch } from "../core/launch";
+import { MachineVitals } from "../mochi/vitals";
 
 const CLAUDE_ID = "integration_claude";
 const CURSOR_ID = "agent_cursor";
@@ -353,6 +354,22 @@ export function registerHookHandlers(island: Island) {
   // The last plan numbers seen survive a restart, as on the Mac.
   State.planUsage ??= restorePlanUsage(storedClaudePlanUsage());
   void onEvent<HookPayload>("hook", (payload) => handleHook(island, payload));
+  void onEvent<{ id: number; description: string; kind: string }>("desktop-confirm-request", (payload) => {
+    const req = {
+      requestId: `desktop:${payload.id}`,
+      sessionId: "desktop",
+      pillId: State.settings.mainPill,
+      tool: `Desktop · ${payload.kind}`,
+      command: payload.description,
+    };
+    if (State.pendingApproval) {
+      State.approvalQueue.push(req);
+    } else {
+      State.beginApproval(req);
+      island.alert("approval");
+    }
+    State.notify();
+  });
   // The relay stopped waiting without a decision and the terminal has taken
   // over: a card still up for that request would be lying (#857).
   void onEvent<string>("approval-expired", (requestId) => {
@@ -380,6 +397,7 @@ function handleHook(island: Island, payload: HookPayload) {
   }
 
   const name = payload.hook_event_name ?? "";
+  MachineVitals.recordAgentWork(Date.now(), State.systemStats?.userIdleSeconds ?? 0);
   const cwd = payload.cwd ?? "";
   const raw = lastPathComponent(cwd);
   const projectName = aliasProjectName(raw || "Session");

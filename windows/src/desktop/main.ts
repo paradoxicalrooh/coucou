@@ -121,6 +121,7 @@ class DesktopMochi {
       this.lastAgentActive = performance.now();
       this.asleep = false;
       this.engine.setState(this.snap.state, true);
+      this.engine.setCharacter((this.snap as { botCharacter?: "mochi" | "visor" }).botCharacter ?? "mochi");
       this.engine.setOutfit(this.snap.outfit, false);
       this.schedule();
       return;
@@ -198,6 +199,7 @@ class DesktopMochi {
     const ctx = this.canvas.getContext("2d");
     if (!ctx) return;
     const engine = this.engine;
+    engine.setCharacter((this.snap as { botCharacter?: "mochi" | "visor" }).botCharacter ?? "mochi");
     engine.setOutfit(this.snap.outfit, true);
     if (!this.asleep) {
       // Windows: the global cursor. Linux: only while the pointer is over him.

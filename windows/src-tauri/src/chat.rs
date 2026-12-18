@@ -36,6 +36,8 @@ pub struct ChatReply {
 pub struct ModelInfo {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub multimodal: Option<bool>,
 }
 
 // ── Conversation ──────────────────────────────────────────────────────────────

@@ -207,6 +207,26 @@ reset times. Both are off by default; turn them on in **Settings… → Plan usa
   once a minute) Coucou starts `codex app-server` and asks it
   `account/rateLimits/read`, as Codex's `/status` does, then stops it (15 s at
   most, never while paused). Codex must be signed in with ChatGPT.
+- **Antigravity (`agy`)**: shows your 5-hour and weekly Antigravity plan limits
+  in the notch header alongside Claude and Codex (`Settings → Agents`).
+
+## Extended Windows Features
+
+- **Multi-Agent & Multi-IDE Workflows**: Supports **Antigravity IDE** (rules and command approval cards), **VS Code**, **Claude Code**, **Codex**, **Gemini CLI**, **Cursor**, **GitHub Copilot**, **OpenCode**, **Muse Code**, and custom CLIs. Pick which agent terminal launches from the island's terminal tab (`notch > terminal`).
+- **One UI 9 Music Island**: Controls Spotify, Apple Music, VLC, YouTube/browser tabs, and any Windows SMTC app with album-art color extraction, blurred artwork backdrop, wave seekbar modes (*Wave Aura*, *String Wave*, *Audio Spectrum*, *Static*), mouse-wheel volume control, and live synced lyrics.
+- **Quick Screenshot & Screen Recording**: Full-screen or region snip, FFmpeg screen recording with optional system audio and mic, automatic clipboard image copy, and 30-day capture history.
+- **ClipKeeper Clipboard History**: Memory/DPAPI-protected clipboard history grouped by day (*Today*, *Yesterday*, date) with instant keyboard search, pin/delete, and password-manager exclusion.
+- **Notifications, Coucoudoro Focus & System Vitals**: Dedicated Notifications view and closed-island toast banners; **Coucoudoro** Pomodoro timer, stopwatch, and task list; live **Machine Vitals** (CPU, RAM, battery, work streak); Bluetooth earbud battery notifications; Weather; and Windows camera/microphone/location privacy dots.
+- **Custom Characters & Terminal Look**: Switch between **Mochi** and the interactive **Visor** bot character (cursor tracking + eye blinking), or enable the **ASCII Mochi & Terminal** aesthetic.
+- **Voice, Custom Wake Phrase & Bidirectional Live**:
+  - **Multi-Backend STT & Memory Control**: Run local offline **Parakeet** or **Whisper** (Tiny/Base/Small), or bring your own Cloud STT key (`OpenAI`, `Groq`, or custom OpenAI-compatible endpoints), with a user-configurable idle auto-unload timer or keep-in-memory toggle.
+  - **Custom Wake Phrase & Hindi Support**: Set any wake phrase (default: **Minerva**) tuned for high responsiveness and single-utterance wake detection, plus Devanagari/Hindi language detection (`hi-IN`) for spoken answers and dynamic assistant naming.
+  - **Eloquent Polish & 2-Tier Router**: Clean up dictation offline via local **Ollama** / **LM Studio** or cloud providers, and accelerate everyday commands with a 2-tier Rust fast-path router.
+  - **Provider-Agnostic Bidirectional Live**: Connect low-latency live audio/screen sessions through **Google Gemini Live**, **OpenAI Realtime**, or custom WebSocket servers (`Voice & AI → Voice & Live`).
+- **Separate Chat, Voice, and Computer & MCP Models**: Searchable model pickers across Notch Chat, Settings → Chat, Voice & Live, and Computer & MCP, with distinct active-model labels and automatic **Multimodal vs. Limited Text-Only** gating.
+- **Agentic Uninterrupted PC Control & stdio MCP**:
+  - **UI Automation & Guarded Input**: Lets multimodal models and external MCP clients (`coucou.exe --mcp` for Claude Code, Codex, VS Code, Cursor) inspect foreground UI controls and drive keyboard/mouse actions.
+  - **Auto | Balanced | Strict Confirmation Gate**: **Auto** runs normal browser/editor clicks, typing, and shortcuts (`Ctrl+T`, `Win+M`, `Win+D`, etc.) without interrupting, while still prompting on critical hotkeys (`Win+R`, `Alt+F4`, `Ctrl+Alt+Del`, `Shift+Delete`) and sensitive targets (Terminals, Run, Registry Editor, password fields), restoring target window focus after **Allow**, and aborting on mouse takeover or double-`Esc`.
 
 ## Weekly recap
 

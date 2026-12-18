@@ -28,8 +28,8 @@ pub struct Reply {
     pub acted: bool,
 }
 
-fn tools() -> Vec<Value> {
-    vec![
+fn tools(include_desktop_visual: bool) -> Vec<Value> {
+    let mut list = vec![
         json!({
             "name": "pills",
             "description": "Add, remove, set as main or list the pills shown in the island at the top of the screen. At most 4 pills besides the main one: remove one first if needed.",
@@ -79,16 +79,62 @@ fn tools() -> Vec<Value> {
             }
         }),
         json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 3 }),
-    ]
+    ];
+    if include_desktop_visual {
+        list.push(json!({
+            "name": "desktop_ui_tree",
+            "description": "Inspect interactive UI elements (buttons, inputs, tabs, coordinates) of the active desktop window.",
+            "input_schema": { "type": "object", "properties": {} }
+        }));
+        list.push(json!({
+            "name": "desktop_screenshot",
+            "description": "Capture a screenshot of the screen (excluding Coucou's own HUD) to inspect layout visually.",
+            "input_schema": { "type": "object", "properties": {} }
+        }));
+        list.push(json!({
+            "name": "desktop_action",
+            "description": "Perform a guarded desktop input action (focus, click x/y, type text, hotkey, scroll). Protected actions require user confirmation.",
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "kind": { "type": "string", "enum": ["click", "double_click", "right_click", "type", "hotkey", "scroll", "focus"] },
+                    "x": { "type": "integer" },
+                    "y": { "type": "integer" },
+                    "text": { "type": "string" },
+                    "keys": { "type": "array", "items": { "type": "string" } },
+                    "delta": { "type": "integer" }
+                },
+                "required": ["kind"]
+            }
+        }));
+    }
+    list
 }
 
-fn system_prompt(pills: &str) -> String {
+pub fn assistant_name(app: &AppHandle) -> String {
+    let raw = crate::flow::get(app)
+        .map(|f| f.store.lock().unwrap().prefs.wake_phrase.clone())
+        .unwrap_or_default();
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return "Minerva".into();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    for prefix in ["okay ", "ok ", "hey "] {
+        if lower.starts_with(prefix) && trimmed.len() > prefix.len() {
+            return trimmed[prefix.len()..].trim().to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+fn system_prompt(name: &str, pills: &str) -> String {
     let t = crate::platform::local_time();
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
     format!(
-        "You are Coucou, a voice assistant living at the top of the screen of the user's {os} computer, a bit like Jarvis: \
-quick, warm, a little playful. It is {:04}-{:02}-{:02} {:02}:{:02}.\n\
-Everything you write is read aloud: answer in the language the user spoke, in one or two short sentences, \
+        "You are {name}, a voice assistant living at the top of the screen of the user's {os} computer, a bit like Jarvis: \
+quick, warm, a little playful. Never call yourself Coucou unless your name is Coucou. It is {:04}-{:02}-{:02} {:02}:{:02}.\n\
+Everything you write is read aloud: answer in the language the user spoke (for Hindi, write natural conversational Hindi in Devanagari script so text-to-speech pronounces it clearly), in one or two short sentences, \
 no markdown, no lists, no emojis, no links.\n\
 Act with the tools instead of describing: pills, music, service_info for the user's own data, open_app, \
 prepare_email, and web_search for anything current (weather, news, scores, prices, facts you are not sure of). \
@@ -102,30 +148,85 @@ Pills: {pills}",
     )
 }
 
+fn openai_tools(include_desktop_visual: bool) -> Vec<Value> {
+    tools(include_desktop_visual)
+        .into_iter()
+        .filter(|t| t["name"].as_str() != Some("web_search"))
+        .map(|t| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": t["name"],
+                    "description": t["description"],
+                    "parameters": t["input_schema"],
+                }
+            })
+        })
+        .collect()
+}
+
 impl Brain {
     pub fn respond(&mut self, app: &AppHandle, transcript: &str) -> Option<Reply> {
         if self.last.elapsed() > FORGET_AFTER {
             self.messages.clear();
         }
         self.last = Instant::now();
+
+        // Tier 0 deterministic fast-path (~0 ms, bypasses heavy reasoning models)
+        if let Some(super::router::FastPath::Tool { name, args, spoken_ok }) =
+            super::router::try_fast_path(transcript)
+        {
+            let (result, acted) = super::run_tool(app, name, &args);
+            let spoken = if acted {
+                spoken_ok.to_string()
+            } else {
+                result
+            };
+            return Some(Reply { text: spoken, acted });
+        }
+
+        let settings = app
+            .try_state::<crate::Shared>()
+            .map(|s| s.settings.lock().unwrap().clone())
+            .unwrap_or_default();
+        let fast_override = crate::flow::get(app)
+            .map(|f| f.store.lock().unwrap().prefs.router_fast_model.clone())
+            .unwrap_or_default();
+        let route = super::router::resolve_route(&settings, &fast_override);
+        let desktop_enabled = settings.desktop_control.enabled;
+
+        // Enforce Multimodal vs Text-Only Limited Mode gate: never capture screenshots
+        // or expose visual control tools if the selected model is text-only.
+        if route.limited_text_only && desktop_enabled && super::router::needs_visual_desktop(transcript) {
+            return Some(Reply {
+                text: crate::i18n::t("Limited text-only mode is active with this model: switch to a multimodal model in Settings → Chat for screen access."),
+                acted: false,
+            });
+        }
+        let include_visual = desktop_enabled && route.is_multimodal;
+
         self.messages.push(json!({ "role": "user", "content": transcript }));
         self.trim();
         let pills = super::ask_island(app, "pills", json!({ "action": "list" })).unwrap_or_default();
-        let system = system_prompt(&pills);
-        let tools = tools();
-        let chat_model = app
-            .try_state::<crate::Shared>()
-            .map(|s| s.settings.lock().unwrap().model.clone())
-            .unwrap_or_default();
+        let name = assistant_name(app);
+        let system = system_prompt(&name, &pills);
+
+        if route.is_local_server {
+            return self.respond_local_server(app, &settings, &route.provider_id, &route.model, &system, include_visual);
+        }
+        if route.provider_id != "anthropic" {
+            return self.respond_openai_compat(app, &route.provider_id, &route.model, &system, include_visual);
+        }
+        let tools = tools(include_visual);
         let mut acted = false;
         let mut spoken = String::new();
-        for _ in 0..5 {
+        for _ in 0..8 {
             let turn = tauri::async_runtime::block_on(async {
                 match crate::claude::voice_turn(FAST_MODEL, &system, &self.messages, &tools).await {
                     Ok(v) => Ok(v),
-                    Err(err) if !chat_model.is_empty() => {
-                        crate::log::line(format!("voice: {err}; the chat's model instead"));
-                        crate::claude::voice_turn(&chat_model, &system, &self.messages, &tools).await
+                    Err(err) if !route.model.is_empty() => {
+                        crate::log::line(format!("voice: {err}; trying {}", route.model));
+                        crate::claude::voice_turn(&route.model, &system, &self.messages, &tools).await
                     }
                     Err(err) => Err(err),
                 }
@@ -167,6 +268,120 @@ impl Brain {
         Some(Reply { text: spoken_text(&spoken), acted })
     }
 
+    fn respond_local_server(
+        &mut self,
+        app: &AppHandle,
+        settings: &crate::settings::Settings,
+        server_id: &str,
+        model: &str,
+        system: &str,
+        include_visual: bool,
+    ) -> Option<Reply> {
+        let srv = crate::local_chat::server(settings, server_id)?;
+        let oa_tools = openai_tools(include_visual);
+        let mut acted = false;
+        let mut spoken = String::new();
+        for _ in 0..8 {
+            let msg = match tauri::async_runtime::block_on(crate::local_chat::voice_turn(
+                &srv,
+                model,
+                system,
+                &self.messages,
+                &oa_tools,
+            )) {
+                Ok(m) => m,
+                Err(err) => {
+                    crate::log::line(format!("voice: {server_id} turn failed: {err}"));
+                    if self.messages.last().is_some_and(|m| m["role"] == "user" && m["content"].is_string()) {
+                        self.messages.pop();
+                    }
+                    return acted.then(|| Reply { text: String::new(), acted });
+                }
+            };
+            if let Some(text) = msg["content"].as_str() {
+                spoken = text.trim().to_string();
+            }
+            let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            if tool_calls.is_empty() {
+                if !spoken.is_empty() {
+                    self.messages.push(json!({ "role": "assistant", "content": spoken }));
+                }
+                break;
+            }
+            self.messages.push(msg);
+            for tc in tool_calls {
+                let name = tc["function"]["name"].as_str().unwrap_or("");
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                let (result, did) = super::run_tool(app, name, &args);
+                acted |= did;
+                self.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": result,
+                }));
+            }
+            spoken.clear();
+        }
+        Some(Reply { text: spoken_text(&spoken), acted })
+    }
+
+    fn respond_openai_compat(
+        &mut self,
+        app: &AppHandle,
+        provider_id: &str,
+        model: &str,
+        system: &str,
+        include_visual: bool,
+    ) -> Option<Reply> {
+        let oa_tools = openai_tools(include_visual);
+        let mut acted = false;
+        let mut spoken = String::new();
+        for _ in 0..8 {
+            let msg = match tauri::async_runtime::block_on(crate::openai_compat::voice_turn(
+                provider_id,
+                model,
+                system,
+                &self.messages,
+                &oa_tools,
+            )) {
+                Ok(m) => m,
+                Err(err) => {
+                    crate::log::line(format!("voice: {provider_id} turn failed: {err}"));
+                    if self.messages.last().is_some_and(|m| m["role"] == "user" && m["content"].is_string()) {
+                        self.messages.pop();
+                    }
+                    return acted.then(|| Reply { text: String::new(), acted });
+                }
+            };
+            if let Some(text) = msg["content"].as_str() {
+                spoken = text.trim().to_string();
+            }
+            let tool_calls = msg["tool_calls"].as_array().cloned().unwrap_or_default();
+            if tool_calls.is_empty() {
+                if !spoken.is_empty() {
+                    self.messages.push(json!({ "role": "assistant", "content": spoken }));
+                }
+                break;
+            }
+            self.messages.push(msg);
+            for tc in tool_calls {
+                let name = tc["function"]["name"].as_str().unwrap_or("");
+                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+                let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
+                let (result, did) = super::run_tool(app, name, &args);
+                acted |= did;
+                self.messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc["id"],
+                    "content": result,
+                }));
+            }
+            spoken.clear();
+        }
+        Some(Reply { text: spoken_text(&spoken), acted })
+    }
+
     /// Keeps the last exchanges, never cutting between a tool call and its result.
     fn trim(&mut self) {
         if self.messages.len() <= 24 {
@@ -192,8 +407,9 @@ impl Brain {
     }
 }
 
-/// What Claude wrote, ready to be said: citations and markdown left out.
+/// What the model wrote, ready to be said: `<think>` blocks, citations and markdown left out.
 pub fn spoken_text(text: &str) -> String {
+    let text = crate::local_chat::filter_thinking_blocks(text);
     let mut out = String::with_capacity(text.len());
     let mut skip = 0;
     for c in text.chars() {
@@ -216,11 +432,12 @@ mod tests {
     fn markdown_and_citations_are_not_read_aloud() {
         assert_eq!(spoken_text("**Done** — Stripe [1] is in the island."), "Done — Stripe is in the island.");
         assert_eq!(spoken_text("  Il fait  20 °C à Bordeaux. "), "Il fait 20 °C à Bordeaux.");
+        assert_eq!(spoken_text("<think>internal reasoning</think>Here is the answer."), "Here is the answer.");
     }
 
     #[test]
     fn every_tool_has_a_schema() {
-        for tool in tools() {
+        for tool in tools(true) {
             assert!(tool["name"].is_string());
             assert!(tool.get("input_schema").is_some() || tool["type"] == "web_search_20250305");
         }

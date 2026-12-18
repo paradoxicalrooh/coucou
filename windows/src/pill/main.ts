@@ -455,8 +455,8 @@ function systemVoice(lang: string | null, gender: string): SpeechSynthesisVoice 
   const want = (lang ?? navigator.language).toLowerCase();
   const short = want.split("-")[0];
   const inLang = voices.filter((v) => v.lang.toLowerCase() === want).concat(voices.filter((v) => v.lang.toLowerCase().split(/[-_]/)[0] === short && v.lang.toLowerCase() !== want));
-  const female = /(female|woman|zira|hortense|julie|denise|aria|jenny|samantha|amelie|eloise)/i;
-  const male = /(male|man\b|david|paul|guy|henri|claude|mark|thomas)/i;
+  const female = /(female|woman|zira|hortense|julie|denise|aria|jenny|samantha|amelie|eloise|swara|kalpana|lekha|neerja|heera|natural.*hi)/i;
+  const male = /(male|man\b|david|paul|guy|henri|claude|mark|thomas|madhur|hemant|prabhat)/i;
   const pick = inLang.find((v) => (gender === "male" ? male.test(v.name) && !female.test(v.name) : female.test(v.name)));
   return pick ?? inLang[0] ?? null;
 }

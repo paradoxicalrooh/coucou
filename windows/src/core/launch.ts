@@ -7,8 +7,36 @@
 // lost, the list fills again with the next sessions. The terminal itself is
 // opened by Rust (src-tauri/src/launch.rs).
 
-import type { AgentTask } from "./state";
+import type { AgentTask, Settings } from "./state";
 import { HOST_OS } from "./pills";
+
+const TERMINAL_NAMES: Record<string, string> = {
+  claude: "Claude Code",
+  antigravity: "Antigravity",
+  codex: "Codex",
+  gemini: "Gemini CLI",
+  cursor: "Cursor",
+  copilot: "Copilot CLI",
+  opencode: "OpenCode",
+};
+
+/** Active terminal CLI id and display name for `notch > terminal`. */
+export function terminalAgentLabel(settings: Pick<Settings, "defaultTerminalAgent" | "customTerminalCommand">): {
+  id: string;
+  name: string;
+} {
+  const id = (settings.defaultTerminalAgent || "claude").trim();
+  if (id === "custom") {
+    const cmd = (settings.customTerminalCommand || "").trim();
+    if (cmd) {
+      const base = cmd.split(/[\\/]/).filter(Boolean).pop() ?? cmd;
+      return { id: "custom", name: base };
+    }
+    return { id: "custom", name: "Custom CLI" };
+  }
+  const name = TERMINAL_NAMES[id];
+  return name ? { id, name } : { id: "claude", name: "Claude Code" };
+}
 
 export const MAX_PROJECTS = 10;
 

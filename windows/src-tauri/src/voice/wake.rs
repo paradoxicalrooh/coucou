@@ -103,6 +103,101 @@ pub fn after_wake(text: &str) -> Option<String> {
     None
 }
 
+fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    let ab: Vec<char> = a.chars().collect();
+    let bb: Vec<char> = b.chars().collect();
+    let la = ab.len();
+    let lb = bb.len();
+    if la.abs_diff(lb) > 1 {
+        return false;
+    }
+    let mut i = 0;
+    let mut j = 0;
+    let mut diffs = 0;
+    while i < la && j < lb {
+        if ab[i] == bb[j] {
+            i += 1;
+            j += 1;
+        } else {
+            diffs += 1;
+            if diffs > 1 {
+                return false;
+            }
+            if la > lb {
+                i += 1;
+            } else if lb > la {
+                j += 1;
+            } else {
+                i += 1;
+                j += 1;
+            }
+        }
+    }
+    if i < la || j < lb {
+        diffs += 1;
+    }
+    diffs <= 1
+}
+
+/// Custom wake phrase detector: delegates to `after_wake` for the built-in
+/// « OK Coucou » variants, and matches contiguous normalized word sequences
+/// for user-defined wake phrases like "Minerva" or "Hey Mochi".
+pub fn after_wake_phrase(text: &str, phrase: &str) -> Option<String> {
+    let norm_phrase = normalize(phrase);
+    if norm_phrase.is_empty() || norm_phrase == "ok coucou" || norm_phrase == "okay coucou" {
+        return after_wake(text);
+    }
+    let target: Vec<&str> = norm_phrase.split_whitespace().collect();
+    if target.is_empty() {
+        return after_wake(text);
+    }
+    let norm_joined = normalize(text);
+    let norm_words: Vec<&str> = norm_joined.split_whitespace().collect();
+    if norm_words.len() < target.len() {
+        return None;
+    }
+    let single_fuzzy = target.len() == 1 && target[0].chars().count() >= 5;
+    for i in 0..=(norm_words.len() - target.len()) {
+        let matched = if single_fuzzy {
+            edit_distance_at_most_one(norm_words[i], target[0])
+        } else {
+            norm_words[i..i + target.len()] == target[..]
+        };
+        if matched {
+            // Reconstruct the trailing words from the original text by skipping
+            // `i + target.len()` normalized tokens.
+            let mut skipped = 0usize;
+            let mut byte_idx = text.len();
+            for (idx, part) in text.split_whitespace().enumerate() {
+                let count = normalize(part).split_whitespace().count();
+                if skipped + count > i + target.len() {
+                    // Find byte offset of `part` in `text`.
+                    let _ = idx;
+                    if let Some(pos) = text.find(part) {
+                        byte_idx = pos;
+                    }
+                    break;
+                }
+                skipped += count;
+                if skipped == i + target.len() {
+                    let after_part = part.as_ptr() as usize - text.as_ptr() as usize + part.len();
+                    byte_idx = after_part.min(text.len());
+                    break;
+                }
+            }
+            let rest = text[byte_idx..]
+                .trim_start_matches([',', '.', '!', ':', ';', '-', ' '])
+                .trim()
+                .to_string();
+            return Some(rest);
+        }
+    }
+    None
+}
+
 /// Speech or silence, 30 ms at a time, against a noise floor that follows the
 /// room. A stretch of speech is handed out once followed by `hangover` frames
 /// of silence, or when it gets too long.
@@ -117,6 +212,8 @@ pub struct Vad {
     preroll: std::collections::VecDeque<f32>,
     /// Silence that ends a stretch, in frames.
     pub hangover: usize,
+    /// Detection sensitivity (0.1..=1.0, default 0.5).
+    pub sensitivity: f32,
 }
 
 pub const FRAME: usize = 480; // 30 ms at 16 kHz
@@ -133,7 +230,8 @@ impl Default for Vad {
             frame: Vec::with_capacity(FRAME),
             current: Vec::new(),
             preroll: std::collections::VecDeque::with_capacity(PREROLL),
-            hangover: 25,
+            hangover: 15,
+            sensitivity: 0.7,
         }
     }
 }
@@ -146,6 +244,9 @@ impl Vad {
 
     /// Feeds 16 kHz samples; the stretches of speech that ended.
     pub fn feed(&mut self, samples: &[f32]) -> Vec<Vec<f32>> {
+        let sens = self.sensitivity.clamp(0.1, 1.0);
+        let mult = (2.6 - (sens - 0.5) * 1.6).max(1.3);
+        let min_rms = (0.006 - (sens - 0.5) * 0.007).max(0.002);
         let mut done = Vec::new();
         for &s in samples {
             self.frame.push(s);
@@ -153,7 +254,7 @@ impl Vad {
                 continue;
             }
             let rms = (self.frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-            let speech = rms > (self.floor * 3.0).max(0.012);
+            let speech = rms > (self.floor * mult).max(min_rms);
             if !speech && !self.in_speech {
                 self.floor = self.floor * 0.97 + rms * 0.03;
             }
@@ -172,7 +273,7 @@ impl Vad {
                 }
             } else if speech {
                 self.speech_frames += 1;
-                if self.speech_frames >= 3 {
+                if self.speech_frames >= 2 {
                     self.in_speech = true;
                     self.current = self.preroll.drain(..).collect();
                     self.current.extend_from_slice(&self.frame);
@@ -204,8 +305,11 @@ impl Vad {
     }
 }
 
-/// "fr-FR" for a French answer, else None (the system's language).
+/// "hi-IN" for Hindi (Devanagari), "fr-FR" for French, else None (system language).
 pub fn speech_lang(text: &str) -> Option<&'static str> {
+    if text.chars().any(|c| ('\u{0900}'..='\u{097F}').contains(&c)) {
+        return Some("hi-IN");
+    }
     let n = normalize(text);
     let words: Vec<&str> = n.split(' ').collect();
     let french = ["le", "la", "les", "est", "tu", "vous", "je", "un", "une", "des", "pour", "pas", "c", "et", "sur", "avec", "ton", "ta"];
@@ -262,5 +366,37 @@ mod tests {
     fn french_answers_are_spoken_in_french() {
         assert_eq!(speech_lang("C'est fait, j'ai ajouté Stripe pour toi."), Some("fr-FR"));
         assert_eq!(speech_lang("Done, Stripe is in the island."), None);
+    }
+
+    #[test]
+    fn hindi_answers_are_spoken_in_hindi() {
+        assert_eq!(speech_lang("नमस्ते, मैं आपकी कैसे मदद कर सकती हूँ?"), Some("hi-IN"));
+    }
+
+    #[test]
+    fn custom_wake_phrase_matches_normalized_words() {
+        assert_eq!(
+            after_wake_phrase("Hey Mochi, check my unread emails", "Hey Mochi").as_deref(),
+            Some("check my unread emails")
+        );
+        assert_eq!(after_wake_phrase("Hey Mochi!", "Hey Mochi").as_deref(), Some(""));
+        assert_eq!(after_wake_phrase("Hello Mochi", "Hey Mochi"), None);
+    }
+
+    #[test]
+    fn minerva_wake_phrase_matches_with_minor_asr_variants() {
+        assert_eq!(
+            after_wake_phrase("Minerva, what time is it?", "Minerva").as_deref(),
+            Some("what time is it?")
+        );
+        assert_eq!(
+            after_wake_phrase("Hey Minerva open settings", "Minerva").as_deref(),
+            Some("open settings")
+        );
+        assert_eq!(
+            after_wake_phrase("Menerva check my mail", "Minerva").as_deref(),
+            Some("check my mail")
+        );
+        assert_eq!(after_wake_phrase("Minerva!", "Minerva").as_deref(), Some(""));
     }
 }

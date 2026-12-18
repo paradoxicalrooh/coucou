@@ -26,7 +26,11 @@ export type IslandViewName =
   | "wardrobe"
   | "update"
   | "whatsNew"
-  | "launch";
+  | "launch"
+  | "music"
+  | "clipboard"
+  | "bell"
+  | "capture";
 
 export type BotStateName =
   | "idle"
@@ -104,6 +108,14 @@ export const VIEW_LAYOUTS: Record<IslandViewName, ViewLayout> = {
   whatsNew: { height: 248, botX: 62, botY: null, botDiameter: 58, agentMode: "none" },
   // A new Claude Code session: Mochi on the left, the project and the prompt (Mac: .launch).
   launch: { height: 160, botX: 58, botY: null, botDiameter: 52, agentMode: "none" },
+  // Universal SMTC music player (One UI 9 style) + wave seek bar & live lyrics.
+  music: { height: 236, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
+  // Clipboard history grouped by day + keyboard search.
+  clipboard: { height: 300, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
+  // Bell hub: Notifications, Coucoudoro Focus, System sliders & Weather sub-tabs.
+  bell: { height: 280, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
+  // Capture tab: full screen, region, FFmpeg recording + Capture card & 30-day history.
+  capture: { height: 236, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
 };
 
 // The upload views above are only the fallback geometry. Once a file is actually
@@ -122,6 +134,7 @@ export function islandSize(
   mode: IslandMode,
   view: IslandViewName,
   chatCount = 0,
+  overviewStats = false,
 ): { w: number; h: number } {
   switch (mode) {
     case "hidden":
@@ -131,7 +144,11 @@ export function islandSize(
     case "compact":
       return { w: COMPACT_W, h: NOTCH_H };
     case "expanded": {
-      const h = view === "prompt" ? chatPromptHeight(chatCount) : VIEW_LAYOUTS[view].height;
+      const h = view === "prompt"
+        ? chatPromptHeight(chatCount)
+        : view === "overview" && overviewStats
+          ? 184
+          : VIEW_LAYOUTS[view].height;
       return { w: EXPANDED_W, h };
     }
   }

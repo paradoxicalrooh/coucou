@@ -36,6 +36,18 @@ export function flowKeyId(prefs: { key: FlowKey; keyCombo?: string[] }): FlowKey
 export type Edge = "bottom" | "bottom-left" | "bottom-right" | "left" | "right";
 export type Style = "verbatim" | "natural" | "polished";
 
+export type SttBackend = "parakeet" | "whisper_base" | "whisper_small" | "openai_api" | "groq_api" | "custom_stt";
+export type VoiceTransport = "standard" | "live";
+export type LiveDriver = "gemini_live" | "openai_realtime" | "custom_ws";
+
+export interface RouteTarget {
+  providerId: string;
+  model: string;
+  isLocalServer: boolean;
+  isMultimodal: boolean;
+  limitedTextOnly: boolean;
+}
+
 export interface FlowPrefs {
   enabled: boolean;
   key: FlowKey;
@@ -58,6 +70,25 @@ export interface FlowPrefs {
   muteOthers: boolean;
   /** One short press of the key starts hands-free dictation, instead of two. */
   oneTapHandsFree: boolean;
+  /** Custom voice wake phrase ("OK Coucou" by default). */
+  wakePhrase: string;
+  /** Wake word microphone VAD sensitivity (0.1..1.0). */
+  wakeSensitivity: number;
+  /** Keep the ~670 MB Parakeet model pinned in RAM instead of unloading after idle. */
+  keepVoiceModelInMemory: boolean;
+  /** Minutes of inactivity before auto-unloading Parakeet from RAM. */
+  voiceModelUnloadMinutes: number;
+  sttBackend?: SttBackend;
+  sttCloudModel?: string;
+  sttCustomUrl?: string;
+  cleanupProvider?: string;
+  cleanupModel?: string;
+  voiceTransport?: VoiceTransport;
+  liveDriver?: LiveDriver;
+  liveModel?: string;
+  liveCustomUrl?: string;
+  liveScreenShare?: boolean;
+  routerFastModel?: string;
 }
 
 export type ModelState =
@@ -68,7 +99,11 @@ export type ModelState =
 
 export interface ModelsStatus {
   parakeet: ModelState;
+  whisperBase?: ModelState;
+  whisperSmall?: ModelState;
   downloadMb: number;
+  whisperBaseMb?: number;
+  whisperSmallMb?: number;
 }
 
 export interface FlowStatus {
@@ -77,6 +112,7 @@ export interface FlowStatus {
   /** "ok", or why the key can't be watched ("wayland", "no-display"). */
   keys: string;
   hasClaudeKey: boolean;
+  hasVoiceKey?: boolean;
   mics: { name: string; default: boolean }[];
   platform: "windows" | "linux";
   autostarted: boolean;
@@ -221,7 +257,14 @@ export const FlowBridge = {
   copy: (text: string) => call<boolean>("flow_copy", { text }),
   pasteAgain: () => call<void>("flow_paste_again"),
   download: () => call<void>("flow_models_download"),
+  downloadKind: (kind: "parakeet" | "whisper_base" | "whisper_small") =>
+    call<void>("flow_model_download", { kind }),
   removeModels: () => call<void>("flow_models_remove"),
+  removeModelsKind: (kind: "parakeet" | "whisper_base" | "whisper_small" | "all") =>
+    call<void>("flow_model_remove", { kind }),
+  voiceEdit: (text: string, instruction: string) =>
+    callOrThrow<string>("flow_voice_edit", { text, instruction }),
+  voiceRouteInfo: (role?: "voice" | "control") => call<RouteTarget>("voice_route_info", role ? { role } : {}),
 
   notes: () => call<NotesState>("notes_state"),
   startNote: () => callOrThrow<string>("notes_start"),
@@ -243,6 +286,9 @@ export const FlowBridge = {
   voiceDone: (id: number) => call<void>("voice_done", { id, text: null }),
   /** speech-dispatcher or espeak-ng, where the webview has no voice. */
   sayNative: (text: string, lang: string | null) => call<boolean>("voice_say_native", { text, lang }),
+  /** On-demand Voice Chat session toggle (listen -> transcribe -> answer). */
+  toggleVoiceChat: () => call<boolean>("voice_chat_toggle"),
+  voiceChatActive: () => call<boolean>("voice_chat_active"),
 };
 
 /** One colour per person in a call: you first, then the others. */

@@ -6,6 +6,7 @@ import { Bridge, IS_TAURI, onDragDrop, type DragDropPayload } from "../core/brid
 import {
   CLOSED_BOT_D, CLOSED_H, closedContent, closedIsland, closedWidth, type ClosedContent,
 } from "../core/closed";
+import { formatFocusClock, type NotchBanner } from "../core/focus";
 import {
   EXPANDED_CORNER, EXPANDED_W, NOTCH_W, PANEL_H, PANEL_W,
   ROUNDED_CORNER, VIEW_LAYOUTS, botGlowColor, botGlowOpacity, botPosition, chatPromptHeight,
@@ -17,6 +18,7 @@ import { Sound } from "../core/sound";
 import { State } from "../core/state";
 import { SPOTIFY_ID, Spotify, islandDances } from "../core/spotify";
 import { BotEngine, hexToRGB } from "../mochi/engine";
+import { drawAsciiMochi } from "../mochi/ascii";
 import { Greeting } from "../mochi/greeting";
 import { createMiniBot, pruneMiniBots, syncMiniBotStates, tickMiniBots } from "../mochi/minibots";
 import { SeasonCache, parseOutfit } from "../mochi/wardrobe";
@@ -47,7 +49,7 @@ const BOT_SIDE = 24;
 const HIT_MARGIN = 14;
 
 /** The views with a text field: the island takes the keyboard while one is on. */
-const TYPING_VIEWS: ReadonlySet<IslandViewName> = new Set(["prompt", "launch"]);
+const TYPING_VIEWS: ReadonlySet<IslandViewName> = new Set(["prompt", "launch", "clipboard", "bell"]);
 
 /** The three views the drop sequence owns; leaving them stops the engine. */
 const UPLOAD_VIEWS: ReadonlySet<IslandViewName> = new Set(["upload", "uploading", "choose"]);
@@ -77,6 +79,7 @@ export class Island {
   private closedEl!: HTMLElement;
   private closedDot!: HTMLElement;
   private closedText!: HTMLElement;
+  private closedPriv!: HTMLElement;
   private closedKey = "";
   /** Width of the closed island for what it shows now. */
   private closedW = 120;
@@ -91,6 +94,9 @@ export class Island {
   private compactPlan!: HTMLElement;
   private compactPlanDot!: HTMLElement;
   private compactPlanLabel!: HTMLElement;
+  private compactFocus!: HTMLElement;
+  private bannerEl!: HTMLElement;
+  private bannerTimer: number | null = null;
   private wakeStrip!: HTMLElement;
 
   private header!: ViewHost;
@@ -250,6 +256,13 @@ export class Island {
         const req = State.pendingApproval;
         void Bridge.log(`decide ${d} req=${req?.requestId ?? "none"}`);
         if (!req) return;
+        if (req.requestId.startsWith("desktop:")) {
+          const confirmId = Number(req.requestId.slice("desktop:".length));
+          Sound.play(d === "deny" ? "blip" : "approve");
+          void Bridge.desktopControlConfirm(confirmId, d !== "deny");
+          this.closeApproval();
+          return;
+        }
         Sound.play(d === "deny" ? "blip" : "approve");
         void Bridge.approvalDecision(req.requestId, d);
         this.closeApproval();
@@ -264,6 +277,13 @@ export class Island {
       answerInTerminal: () => {
         const req = State.pendingApproval;
         if (!req) return;
+        if (req.requestId.startsWith("desktop:")) {
+          const confirmId = Number(req.requestId.slice("desktop:".length));
+          Sound.play("blip");
+          void Bridge.desktopControlConfirm(confirmId, false);
+          this.closeApproval();
+          return;
+        }
         Sound.play("blip");
         void Bridge.approvalDecline(req.requestId);
         this.closeApproval();
@@ -326,6 +346,13 @@ export class Island {
     this.wakeStrip = h("div", { id: "wake-strip" });
     this.closedDot = h("span", { class: "dot" });
     this.closedText = h("span", { class: "text" });
+    this.closedPriv = h(
+      "span",
+      { id: "closed-privacy", class: "privacy-dots" },
+      h("span", { class: "priv-dot cam", title: tl("Camera active") }),
+      h("span", { class: "priv-dot mic", title: tl("Microphone active") }),
+      h("span", { class: "priv-dot loc", title: tl("Location active") }),
+    );
     this.closedEl = h("div", { id: "island-closed" }, this.closedDot, this.closedText);
     this.botGlow = h("div", { id: "bot-glow" });
     this.botCanvas = h("canvas", { id: "bot-canvas" });
@@ -380,6 +407,26 @@ export class Island {
       this.uploadCanvas.el,
       this.contentEl,
     );
+    this.compactFocus = h("button", {
+      id: "compact-focus",
+      title: tl("Coucoudoro Focus"),
+      onmousedown: (e) => { e.stopPropagation(); },
+      onclick: (e) => {
+        e.stopPropagation();
+        this.fsm.forceHome();
+        this.expand("bell");
+      },
+    });
+    this.bannerEl = h("div", {
+      id: "notch-banner",
+      onmousedown: (e) => { e.stopPropagation(); },
+      onclick: (e) => {
+        e.stopPropagation();
+        State.notchBanner = null;
+        this.fsm.forceHome();
+        this.expand("bell");
+      },
+    });
     this.islandEl = h(
       "div",
       { id: "island" },
@@ -388,8 +435,11 @@ export class Island {
       this.botCanvas,
       this.miniGrid,
       this.compactPlan,
+      this.compactFocus,
+      this.bannerEl,
       this.clockEl,
       this.closedEl,
+      this.closedPriv,
       this.countdown,
     );
 
@@ -468,11 +518,55 @@ export class Island {
     }
     // Folding all the way: the closed island's width for what it will show.
     if (mode === "hidden") this.updateClosed();
-    else this.closedEl.classList.remove("on");
+    else {
+      this.closedEl.classList.remove("on");
+      this.closedPriv.style.display = "none";
+    }
+    this.syncStatsPolling();
     this.scheduleClosedLife();
     this.updateWindowCollapsed();
     this.animateGeometry(modeOrder(mode) < modeOrder(prev));
     State.notify();
+  }
+
+  private lastStatsActive = false;
+  private lastPrivacyActive = false;
+  syncStatsPolling() {
+    const active =
+      !State.paused &&
+      State.mode === "expanded" &&
+      (State.view === "overview" || State.view === "empty") &&
+      (State.settings.showSystemStatsInHome || State.settings.showMachineVitals);
+    if (active !== this.lastStatsActive) {
+      this.lastStatsActive = active;
+      void Bridge.setSystemStatsActive(active);
+    }
+    const privacyActive =
+      !State.paused &&
+      State.settings.bell.showPrivacyIndicators &&
+      (State.mode === "hidden" ||
+        State.mode === "compact" ||
+        (State.mode === "expanded" && (State.view === "bell" || State.view === "overview")));
+    if (privacyActive !== this.lastPrivacyActive) {
+      this.lastPrivacyActive = privacyActive;
+      void Bridge.setPrivacyActive(privacyActive);
+    }
+  }
+
+  /** Transient notch banner for Windows toast notifications, earbud connects & focus transitions. */
+  showBanner(banner: Omit<NotchBanner, "until">, durationMs = 4200) {
+    if (State.paused) return;
+    State.notchBanner = { ...banner, until: Date.now() + durationMs };
+    if (this.bannerTimer != null) window.clearTimeout(this.bannerTimer);
+    if (State.mode === "hidden") this.revealSilently();
+    State.notify();
+    this.bannerTimer = window.setTimeout(() => {
+      this.bannerTimer = null;
+      if (State.notchBanner && State.notchBanner.until <= Date.now()) {
+        State.notchBanner = null;
+        State.notify();
+      }
+    }, durationMs + 50);
   }
 
   /** True while the drop sequence owns the island body. */
@@ -520,6 +614,7 @@ export class Island {
     const grew = VIEW_LAYOUTS[view].height >= VIEW_LAYOUTS[State.view].height;
     State.view = view;
     State.lastActivity = performance.now();
+    this.syncStatsPolling();
     this.animateGeometry(!grew);
     State.notify();
   }
@@ -857,7 +952,12 @@ export class Island {
     if (State.mode === "hidden" && this.closedShows) {
       return { w: this.closedW, h: CLOSED_H, r: 10 };
     }
-    let { w, h } = islandSize(State.mode, State.view, State.chatHistory.length);
+    let { w, h } = islandSize(
+      State.mode,
+      State.view,
+      State.chatHistory.length,
+      State.settings.showSystemStatsInHome,
+    );
     if (State.mode === "expanded" && State.view === "question" && State.pendingApproval?.questions) {
       h = QUESTION_PICKER_H;
     }
@@ -992,12 +1092,23 @@ export class Island {
         now: new Date(),
         locale: language(),
         planUsage: State.planUsage,
+        antigravityUsage: State.antigravityPlanUsage,
         music: State.spotifyPlaying && track ? { title: track.title, artist: track.artist } : null,
       })
       : null;
     const key = content ? `${style}|${content.text}|${content.dot ?? ""}|${content.note}` : style;
     const shown = State.mode === "hidden" && this.closedShows;
     this.closedEl.classList.toggle("on", shown && content != null);
+    const priv = State.privacyIndicators;
+    const privOn =
+      State.mode === "hidden" &&
+      State.settings.bell.showPrivacyIndicators &&
+      (priv.cameraActive || priv.micActive || priv.locationActive);
+    this.closedPriv.style.display = privOn ? "inline-flex" : "none";
+    const dots = this.closedPriv.children;
+    if (dots[0] instanceof HTMLElement) dots[0].style.display = priv.cameraActive ? "" : "none";
+    if (dots[1] instanceof HTMLElement) dots[1].style.display = priv.micActive ? "" : "none";
+    if (dots[2] instanceof HTMLElement) dots[2].style.display = priv.locationActive ? "" : "none";
     if (key === this.closedKey) return;
     this.closedKey = key;
     this.closedText.textContent = content?.text ?? "";
@@ -1096,6 +1207,42 @@ export class Island {
     });
 
     void onDragDrop((e) => this.onDragDrop(e));
+
+    // Scroll over the island / Music pill adjusts system volume when enabled.
+    let volWheelLock = 0;
+    this.islandEl.addEventListener(
+      "wheel",
+      (e) => {
+        if (e.ctrlKey || !State.settings.music.scrollVolumeEnabled) return;
+        const musicActive =
+          State.view === "music" ||
+          Spotify.state.playing ||
+          (State.mode === "compact" && Spotify.state.track != null);
+        if (!musicActive) return;
+        // Let scrollable lyrics / lists scroll normally when pointer is inside them.
+        const target = e.target as HTMLElement | null;
+        if (target?.closest(".music-lyrics, .clip-list, .bell-list, .focus-task-list, .sys-bt-list, .cap-list, .gh-list, .picker-list")) return;
+        const now = performance.now();
+        if (now - volWheelLock < 60) return;
+        volWheelLock = now;
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : Math.max(1, Math.min(20, State.settings.music.scrollVolumeStep || 2));
+        const delta = e.deltaY < 0 ? step : -step;
+        void Bridge.adjustSystemVolume(delta).then((next) => {
+          if (next == null) return;
+          Spotify.state = { ...Spotify.state, volume: next };
+          State.volumeHud = { percent: next, until: Date.now() + 1200 };
+          State.notify();
+          window.setTimeout(() => {
+            if (State.volumeHud && State.volumeHud.until <= Date.now()) {
+              State.volumeHud = null;
+              State.notify();
+            }
+          }, 1250);
+        });
+      },
+      { passive: false },
+    );
 
     // Outside Tauri (plain browser) drive the cursor from DOM events so the
     // island can be inspected with `npm run dev`.
@@ -1412,6 +1559,7 @@ export class Island {
     const mainFocused = State.focusId == null || State.focusId === State.mainPillId;
     const showOutfit = mainFocused || State.mode !== "expanded" || inWardrobe;
     const outfit = State.wardrobePreview ?? this.seasons.get(parseOutfit(State.settings.mochiOutfit));
+    this.engine.setCharacter(State.settings.botCharacter ?? "mochi");
     this.engine.setOutfit(showOutfit ? outfit : "none", !inWardrobe);
     // Dances while music plays: always in the compact island, expanded only on
     // the music pill's card (BotCanvasView, macOS). Asked every frame.
@@ -1433,7 +1581,11 @@ export class Island {
     ctx.setTransform(dpr, 0, 0, dpr, BOT_SIDE * dpr, 0);
     ctx.save();
     this.engine.applyDance(ctx, w, hCss);
-    this.engine.draw(ctx, w, hCss);
+    if (State.settings.terminalTheme) {
+      drawAsciiMochi(ctx, w, hCss, State.effectiveState, performance.now() / 1000, this.engine.lookX, this.engine.bodyColor);
+    } else {
+      this.engine.draw(ctx, w, hCss);
+    }
     ctx.restore();
   }
 
@@ -1469,6 +1621,7 @@ export class Island {
   // ── DOM sync ────────────────────────────────────────────────────────────────
 
   private syncDom() {
+    this.islandEl.classList.toggle("terminal-theme", Boolean(State.settings.terminalTheme));
     const expanded = State.mode === "expanded";
     const greetingActive = expanded && State.view === "greeting";
 
@@ -1534,6 +1687,30 @@ export class Island {
       const color = planColor(pct);
       this.compactPlan.style.setProperty("--plan", color);
       this.compactPlanLabel.textContent = pct != null ? `${Math.round(pct)}%` : "—";
+    }
+
+    // Compact Coucoudoro focus countdown chip
+    const focusSnap = State.focusSnapshot;
+    const showCompactFocus =
+      State.mode === "compact" &&
+      State.settings.focus.showCompactTimer &&
+      focusSnap != null &&
+      (focusSnap.phase !== "idle" || focusSnap.running);
+    this.compactFocus.classList.toggle("on", showCompactFocus);
+    if (showCompactFocus && focusSnap) {
+      this.compactFocus.textContent = formatFocusClock(focusSnap.remainingSeconds);
+      this.compactFocus.classList.toggle("rest", focusSnap.phase === "shortBreak" || focusSnap.phase === "longBreak");
+    }
+
+    // Transient notch banner (Bluetooth earbuds / Windows toast / Coucoudoro cue)
+    const banner = State.notchBanner && State.notchBanner.until > Date.now() ? State.notchBanner : null;
+    this.bannerEl.classList.toggle("on", banner != null && State.mode !== "hidden");
+    if (banner) {
+      const dot = h("i", { class: "nb-dot", style: `background:${banner.accent ?? "#38bdf8"}` });
+      const title = h("span", { class: "nb-title", text: banner.title });
+      const detail = banner.detail ? h("span", { class: "nb-detail", text: banner.detail }) : null;
+      const badge = banner.badge ? h("span", { class: "nb-badge", text: banner.badge }) : null;
+      this.bannerEl.replaceChildren(dot, title, ...(detail ? [detail] : []), ...(badge ? [badge] : []));
     }
 
     this.updateClock();

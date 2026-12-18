@@ -123,6 +123,8 @@ pub fn setup(app: &AppHandle) {
     app.manage(flow.clone());
     pill::setup(app);
     let prefs = flow.store.lock().unwrap().prefs.clone();
+    speech::configure_memory(prefs.keep_voice_model_in_memory, prefs.voice_model_unload_minutes);
+    speech::configure_stt(&prefs.stt_backend, &prefs.stt_cloud_model, &prefs.stt_custom_url);
     pill::update(app, |s| {
         s.edge = pill::edge_name(prefs.edge).into();
         s.hide_idle = prefs.hide_pill;
@@ -176,7 +178,9 @@ fn enable(app: &AppHandle, flow: &Arc<Flow>) {
         .ok();
     *running = Some(Running { tx, _listener: listener });
     drop(running);
-    speech::preload();
+    if prefs.keep_voice_model_in_memory {
+        speech::preload();
+    }
     pill::update(app, |s| s.enabled = true);
     crate::log::line(format!("flow dictation on ({})", prefs.key.label(&prefs.key_combo)));
 }
@@ -398,15 +402,31 @@ fn process(app: &AppHandle, flow: &Arc<Flow>, samples: &[f32], front: Option<&(S
         pill::update(app, |s| s.phase = "idle".into());
         return Ok(());
     }
-    let (prepared, style, cleanup, words, key) = {
+    let (prepared, style, cleanup, cleanup_provider, cleanup_model, words, key) = {
         let store = flow.store.lock().unwrap();
         let app_id = front.map(|(id, _)| id.as_str());
-        (store.prepare(&raw), store.style_for(app_id), store.prefs.cleanup, store.words.words.clone(), store.prefs.key.codes(&store.prefs.key_combo))
+        (
+            store.prepare(&raw),
+            store.style_for(app_id),
+            store.prefs.cleanup,
+            store.prefs.cleanup_provider.clone(),
+            store.prefs.cleanup_model.clone(),
+            store.words.words.clone(),
+            store.prefs.key.codes(&store.prefs.key_combo),
+        )
     };
     let mut written = prepared.text.clone();
-    if cleanup && style != store::Style::Verbatim && cleanup::has_key() {
+    if cleanup && style != store::Style::Verbatim && cleanup::is_ready(app, &cleanup_provider, &cleanup_model) {
         let app_name = front.map(|(_, n)| n.clone());
-        let cleaned = tauri::async_runtime::block_on(cleanup::clean(&prepared.text, style, app_name.as_deref(), &words));
+        let cleaned = tauri::async_runtime::block_on(cleanup::clean_for(
+            app,
+            &cleanup_provider,
+            &cleanup_model,
+            &prepared.text,
+            style,
+            app_name.as_deref(),
+            &words,
+        ));
         if text::keeps_marks(&cleaned, &prepared.snippets) {
             written = cleaned;
         }
@@ -465,6 +485,7 @@ pub struct FlowStatus {
     /// "ok", or why the key can't be watched here ("wayland", "no-display").
     keys: String,
     has_claude_key: bool,
+    has_voice_key: bool,
     mics: Vec<audio::InputDevice>,
     platform: &'static str,
     /// Coucou started with the computer.
@@ -474,15 +495,19 @@ pub struct FlowStatus {
 }
 
 #[tauri::command]
-pub fn flow_status(flow: State<Arc<Flow>>) -> FlowStatus {
+pub fn flow_status(app: AppHandle, flow: State<Arc<Flow>>) -> FlowStatus {
+    let prefs = flow.store.lock().unwrap().prefs.clone();
+    let has_cleanup = cleanup::is_ready(&app, &prefs.cleanup_provider, &prefs.cleanup_model);
+    let has_voice = crate::voice::has_any_brain(&app);
     FlowStatus {
-        prefs: flow.store.lock().unwrap().prefs.clone(),
+        prefs,
         models: speech::status(),
         keys: match os::keys_supported() {
             Ok(()) => "ok".into(),
             Err(why) => why.into(),
         },
-        has_claude_key: cleanup::has_key(),
+        has_claude_key: has_cleanup,
+        has_voice_key: has_voice,
         mics: audio::input_devices(),
         platform: if cfg!(windows) { "windows" } else { "linux" },
         autostarted: crate::launched_at_login(),
@@ -517,7 +542,17 @@ pub fn flow_set_prefs(app: AppHandle, flow: State<Arc<Flow>>, prefs: Prefs) {
     if prefs.enabled && (!before.enabled || restart) {
         enable(&app, &flow);
     }
-    if before.voice != prefs.voice || before.mic != prefs.mic {
+    speech::configure_memory(prefs.keep_voice_model_in_memory, prefs.voice_model_unload_minutes);
+    speech::configure_stt(&prefs.stt_backend, &prefs.stt_cloud_model, &prefs.stt_custom_url);
+    if prefs.keep_voice_model_in_memory && speech::is_local_backend() {
+        speech::preload();
+    }
+    if before.voice != prefs.voice
+        || before.mic != prefs.mic
+        || before.stt_backend != prefs.stt_backend
+        || before.voice_transport != prefs.voice_transport
+        || before.live_driver != prefs.live_driver
+    {
         if before.mic != prefs.mic {
             crate::voice::restart(&app);
         } else {
@@ -661,8 +696,27 @@ pub fn flow_models_download(app: AppHandle) {
 }
 
 #[tauri::command]
+pub fn flow_model_download(app: AppHandle, kind: String) {
+    speech::download_kind(app, kind);
+}
+
+#[tauri::command]
 pub fn flow_models_remove(app: AppHandle) {
     speech::remove(&app);
+}
+
+#[tauri::command]
+pub fn flow_model_remove(app: AppHandle, kind: String) {
+    speech::remove_kind(&app, kind);
+}
+
+#[tauri::command]
+pub async fn flow_voice_edit(app: AppHandle, flow: State<'_, Arc<Flow>>, text: String, instruction: String) -> Result<String, String> {
+    let (provider, model) = {
+        let p = &flow.store.lock().unwrap().prefs;
+        (p.cleanup_provider.clone(), p.cleanup_model.clone())
+    };
+    cleanup::voice_edit_text(&app, &provider, &model, &text, &instruction).await
 }
 
 // ── The pill's page ───────────────────────────────────────────────────────────

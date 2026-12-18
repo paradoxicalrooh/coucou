@@ -97,6 +97,7 @@ pub enum Agent {
     Cursor,
     Codex,
     Copilot,
+    VsCode,
     Muse,
     OpenCode,
     Amp,
@@ -107,6 +108,7 @@ impl Agent {
     pub const ALL: &'static [Agent] = &[
         Agent::Codex,
         Agent::Copilot,
+        Agent::VsCode,
         Agent::Muse,
         Agent::Gemini,
         Agent::Antigravity,
@@ -124,6 +126,7 @@ impl Agent {
             Agent::Cursor => "cursor",
             Agent::Codex => "codex",
             Agent::Copilot => "copilot",
+            Agent::VsCode => "vscode",
             Agent::Muse => "muse",
             Agent::OpenCode => "opencode",
             Agent::Amp => "amp",
@@ -143,6 +146,7 @@ impl Agent {
             Agent::Cursor => vec![home.join(".cursor").join("hooks.json")],
             Agent::Codex => vec![home.join(".codex").join("hooks.json")],
             Agent::Copilot => vec![home.join(".copilot").join("hooks").join("coucou.json")],
+            Agent::VsCode => vec![home.join(".copilot").join("hooks").join("coucou-vscode.json")],
             Agent::Muse => vec![home.join(".config").join("muse").join("settings.json")],
             // OpenCode and Amp read ~/.config on Windows too.
             Agent::OpenCode => vec![home.join(".config").join("opencode").join("plugins").join("coucou.js")],
@@ -218,6 +222,14 @@ impl Agent {
                     .collect();
                 Box::new(move |v| copilot_install(v, &entries).map(Some))
             }
+            (Agent::VsCode, false) => Box::new(vscode_uninstall),
+            (Agent::VsCode, true) => {
+                let entries: Vec<(String, Value)> = VSCODE_EVENTS
+                    .iter()
+                    .map(|(event, timeout)| (event.to_string(), vscode_entry(relay, event, *timeout)))
+                    .collect();
+                Box::new(move |v| vscode_install(v, &entries).map(Some))
+            }
             (Agent::Muse, false) => Box::new(|v| groups_uninstall(v, "muse").map(Some)),
             (Agent::Muse, true) => {
                 let commands: Vec<(String, String, u64)> = MUSE_EVENTS
@@ -259,6 +271,10 @@ impl Agent {
                 .get("hooks")
                 .and_then(Value::as_object)
                 .is_some_and(|h| h.values().filter_map(Value::as_array).flatten().any(copilot_entry_is_ours)),
+            Agent::VsCode => json()
+                .get("hooks")
+                .and_then(Value::as_object)
+                .is_some_and(|h| h.values().filter_map(Value::as_array).flatten().any(vscode_entry_is_ours)),
             Agent::Muse => groups_have_ours(&json(), "muse"),
             Agent::OpenCode | Agent::Amp | Agent::Hermes => false,
         }
@@ -283,6 +299,7 @@ impl Agent {
             Agent::Cursor => "Cursor Agent",
             Agent::Codex => "Codex",
             Agent::Copilot => "GitHub Copilot CLI",
+            Agent::VsCode => "VS Code Agent",
             Agent::Muse => "Muse Code",
             Agent::OpenCode => "OpenCode",
             Agent::Amp => "Amp",
@@ -299,6 +316,7 @@ impl Agent {
             Agent::Cursor => t("Restart Cursor to pick the hooks up."),
             Agent::Codex => t("Codex runs new hooks only once you trust them: start Codex and review them once with /hooks."),
             Agent::Copilot => t("Start a new Copilot CLI session to pick the hooks up."),
+            Agent::VsCode => t("Reload VS Code (Developer: Reload Window) to pick up the hooks."),
             Agent::Muse => t("Start a new Muse Code session to pick the hooks up."),
             Agent::OpenCode => t("Restart OpenCode to load the plugin."),
             Agent::Amp => t("Restart Amp to load the plugin."),
@@ -694,6 +712,76 @@ fn copilot_uninstall(root: &Value) -> Result<Option<Value>, String> {
     }
     // Nothing of anyone else's left: the file was Coucou's, and goes.
     if root.keys().all(|k| k == "version") {
+        return Ok(None);
+    }
+    Ok(Some(Value::Object(root)))
+}
+
+// ── VS Code Copilot Agent — ~/.copilot/hooks/coucou-vscode.json ──────────────
+//
+// VS Code discovers hooks from ~/.copilot/hooks/*.json automatically via
+// `chat.hookFilesLocations` (without touching VS Code's own JSONC user settings).
+// Uses VS Code's PascalCase event names and `"command"` / `"windows"` keys.
+
+const VSCODE_EVENTS: &[(&str, u64)] = &[
+    ("SessionStart", 10),
+    ("UserPromptSubmit", 10),
+    ("PreToolUse", 10),
+    ("PostToolUse", 10),
+    ("SubagentStart", 10),
+    ("SubagentStop", 10),
+    ("Stop", 10),
+];
+
+fn vscode_entry(relay: &Relay, event: &str, timeout: u64) -> Value {
+    let args = format!("--agent vscode {event}");
+    let mut entry = json!({
+        "type": "command",
+        "command": relay.command(Shell::Cmd, &args),
+        "timeout": timeout,
+    });
+    if relay.windows {
+        entry["windows"] = json!(relay.command(Shell::PowerShell, &args));
+    }
+    entry
+}
+
+fn vscode_entry_is_ours(entry: &Value) -> bool {
+    ["command", "windows", "bash", "powershell"]
+        .iter()
+        .any(|k| is_our_command(entry.get(*k), "vscode"))
+}
+
+fn vscode_install(root: &Value, entries: &[(String, Value)]) -> Result<Value, String> {
+    let mut root = root.as_object().cloned().unwrap_or_default();
+    let mut hooks = object_at(&root, "hooks")?;
+    for (event, entry) in entries {
+        let mut list = list_at(&hooks, event)?;
+        list.retain(|e| !vscode_entry_is_ours(e));
+        list.push(entry.clone());
+        hooks.insert(event.clone(), Value::Array(list));
+    }
+    root.insert("hooks".into(), Value::Object(hooks));
+    Ok(Value::Object(root))
+}
+
+fn vscode_uninstall(root: &Value) -> Result<Option<Value>, String> {
+    let mut root = root.as_object().cloned().unwrap_or_default();
+    if root.contains_key("hooks") {
+        let mut hooks = object_at(&root, "hooks")?;
+        for list in hooks.values_mut() {
+            if let Value::Array(entries) = list {
+                entries.retain(|e| !vscode_entry_is_ours(e));
+            }
+        }
+        hooks.retain(|_, v| !v.as_array().is_some_and(Vec::is_empty));
+        if hooks.is_empty() {
+            root.remove("hooks");
+        } else {
+            root.insert("hooks".into(), Value::Object(hooks));
+        }
+    }
+    if root.is_empty() {
         return Ok(None);
     }
     Ok(Some(Value::Object(root)))
@@ -1283,6 +1371,18 @@ mod tests {
             entry["bash"],
             "\"C:/Users/me/AppData/Local/Coucou/bin/coucou-hook.exe\" --agent copilot preToolUse"
         );
+    }
+
+    #[test]
+    fn vscode_gets_its_own_hooks_file_and_goes_on_uninstall() {
+        let (home, installed, removed) = round_trip(Agent::VsCode, None);
+        for (event, timeout) in VSCODE_EVENTS {
+            let entry = &installed["hooks"][event][0];
+            assert_eq!(entry["timeout"], *timeout);
+            assert!(entry["command"].as_str().unwrap().ends_with(&format!("--agent vscode {event}")));
+        }
+        assert!(removed.is_none(), "coucou-vscode.json should be removed cleanly");
+        let _ = std::fs::remove_dir_all(home);
     }
 
     #[test]

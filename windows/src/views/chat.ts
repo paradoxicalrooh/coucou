@@ -11,7 +11,7 @@ import { ICONS } from "./icons";
 import { renderMarkdown } from "./markdown";
 import { Bridge, onEvent, type ChatContext, type ModelInfo } from "../core/bridge";
 import {
-  activeModel, pickModel, providerDef, visibleProviders, withModel, type ProviderDef,
+  activeModel, isModelMultimodal, pickModel, providerDef, rememberModelCapabilities, visibleProviders, withModel, type ProviderDef,
 } from "../core/providers";
 import { Sound } from "../core/sound";
 import { chipLabel, loadSubscriptions, subscribedProviders, subscription } from "../core/subscriptions";
@@ -19,6 +19,7 @@ import { State, type ChatMessage } from "../core/state";
 import type { ViewHost } from "./views";
 import { N_, t, tl } from "../i18n/i18n";
 import { HOST_OS } from "../core/pills";
+import { FlowBridge } from "../core/flow";
 import { MailChat, splitPlan } from "../core/mail";
 import { mailPlanCard } from "./mailplan";
 
@@ -79,14 +80,24 @@ interface Picker {
   readonly isOpen: boolean;
 }
 
-/** Provider chips, then the chosen provider's models — ModelPickerView. */
+/** Provider chips, search box, then the chosen provider's models — ModelPickerView. */
 function buildPicker(onChange: () => void): Picker {
   const chips = h("div", { class: "picker-chips" });
+  const searchInput = h("input", {
+    type: "text",
+    class: "picker-search",
+    placeholder: t("Search models…"),
+    spellcheck: "false",
+    autocomplete: "off",
+    style: "display:none",
+  }) as HTMLInputElement;
   const list = h("div", { class: "picker-list" });
-  const el = h("div", { class: "picker" }, chips, h("div", { class: "picker-rule" }), list);
+  const el = h("div", { class: "picker" }, chips, h("div", { class: "picker-rule" }), searchInput, list);
 
   /** Models already asked for, by provider; a model server is asked again each time. */
   const cache = new Map<string, ModelInfo[]>();
+  let currentProvider: ProviderDef | null = null;
+  let currentModels: ModelInfo[] = [];
   let isOpen = false;
   let request = 0;
 
@@ -105,6 +116,7 @@ function buildPicker(onChange: () => void): Picker {
         State.settings = { ...State.settings, chatProvider: p.id };
         saveSettings();
         Sound.play("pop");
+        searchInput.value = "";
         drawChips();
         void loadModels();
         onChange();
@@ -114,6 +126,7 @@ function buildPicker(onChange: () => void): Picker {
   }
 
   function status(text: string, withSettings = false) {
+    searchInput.style.display = "none";
     clear(list);
     const line = h("div", { class: "picker-status", text });
     if (withSettings) {
@@ -128,12 +141,22 @@ function buildPicker(onChange: () => void): Picker {
     list.append(line);
   }
 
-  function drawModels(p: ProviderDef, models: ModelInfo[]) {
+  function renderFilteredList() {
+    if (!currentProvider) return;
+    const p = currentProvider;
+    const q = (searchInput.value ?? "").trim().toLowerCase();
+    const filtered = q
+      ? currentModels.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
+      : currentModels;
     clear(list);
     // Through a subscription, a tool other than Claude Code uses its own model ("").
     const ownModel = subscription(p.id)?.on && p.id !== "anthropic";
     const current = ownModel ? "" : activeModel(State.settings);
-    for (const m of models) {
+    if (filtered.length === 0) {
+      list.append(h("div", { class: "picker-status", text: t("No models match \"{0}\"", { 0: (searchInput.value ?? "").trim() }) }));
+      return;
+    }
+    for (const m of filtered) {
       const on = m.id === current;
       const row = h(
         "button",
@@ -150,8 +173,35 @@ function buildPicker(onChange: () => void): Picker {
       });
       list.append(row);
     }
-    list.querySelector(".picker-model.on")?.scrollIntoView({ block: "nearest" });
+    (list.querySelector?.(".picker-model.on") as HTMLElement | null)?.scrollIntoView?.({ block: "nearest" });
   }
+
+  function drawModels(p: ProviderDef, models: ModelInfo[]) {
+    currentProvider = p;
+    currentModels = models;
+    rememberModelCapabilities(p.id, models);
+    searchInput.style.display = models.length > 5 ? "" : "none";
+    renderFilteredList();
+    if (models.length > 5 && isOpen) {
+      queueMicrotask(() => searchInput.focus());
+    }
+  }
+
+  searchInput.addEventListener("input", renderFilteredList);
+  searchInput.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      e.stopPropagation();
+      if (searchInput.value) {
+        searchInput.value = "";
+        renderFilteredList();
+      } else {
+        close();
+      }
+    } else if (e.key === "Enter") {
+      e.preventDefault();
+      (list.querySelector(".picker-model") as HTMLButtonElement | null)?.click();
+    }
+  });
 
   async function loadModels() {
     const p = providerDef(State.settings.chatProvider);
@@ -229,7 +279,20 @@ export function buildPrompt(onHeightChange: () => void): ViewHost {
     spellcheck: "false",
   }) as HTMLInputElement;
   const send = h("button", { class: "send-btn", title: tl(STRINGS.send) }, svg(ICONS.arrowUp, 11));
-  const bar = h("div", { class: "chat-bar" }, input, send);
+  const voiceBtn = h("button", {
+    class: "voice-chat-btn",
+    title: tl("Voice chat"),
+    onclick: () => {
+      void FlowBridge.toggleVoiceChat().then((active) => {
+        voiceBtn.classList.toggle("on", active === true);
+      });
+    },
+  }, svg(ICONS.mic, 12, { stroke: 1.8 }));
+  void FlowBridge.voiceChatActive().then((active) => voiceBtn.classList.toggle("on", active === true));
+  void onEvent<boolean>("voice-chat-state", (active) => {
+    voiceBtn.classList.toggle("on", active === true);
+  });
+  const bar = h("div", { class: "chat-bar" }, input, voiceBtn, send);
 
   const modelDot = h("i", { class: "model-dot" });
   const modelName = h("span", { class: "model-name" });
@@ -249,6 +312,13 @@ export function buildPrompt(onHeightChange: () => void): ViewHost {
     mailBtn.classList.toggle("on", MailChat.on);
   });
   const modelRow = h("div", { class: "model-row" }, modelBtn);
+  const limitedBadge = h("span", {
+    class: "model-limited-badge",
+    text: t("Limited · Text-only"),
+    title: t("Text-only model: Chat & Voice-to-Chat active; screen capture and visual computer control disabled."),
+    style: "display:none",
+  });
+  modelRow.append(limitedBadge);
   if (HOST_OS === "windows") modelRow.prepend(mailBtn);
 
   const body = h("div", { class: "chat-body" });
@@ -269,8 +339,11 @@ export function buildPrompt(onHeightChange: () => void): ViewHost {
 
   function drawModelButton() {
     const p = providerDef(State.settings.chatProvider);
+    const modelId = activeModel(State.settings);
     modelDot.style.background = p.accent;
-    modelName.textContent = chipLabel(State.settings, activeModel(State.settings)) || t(STRINGS.noModel);
+    modelName.textContent = chipLabel(State.settings, modelId) || t(STRINGS.noModel);
+    const limited = Boolean(modelId) && !isModelMultimodal(p.id, modelId);
+    limitedBadge.style.display = limited ? "" : "none";
     modelBtn.classList.toggle("open", picker.isOpen);
     modelBtn.disabled = sending;
   }

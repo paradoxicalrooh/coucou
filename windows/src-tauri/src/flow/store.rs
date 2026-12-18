@@ -118,6 +118,37 @@ pub struct Prefs {
     pub voice_gender: String,
     /// One short press of the key starts hands-free dictation, instead of two.
     pub one_tap_hands_free: bool,
+    /// Custom voice wake phrase ("OK Coucou" by default).
+    pub wake_phrase: String,
+    /// Wake word microphone VAD sensitivity (0.1 = strict .. 1.0 = sensitive).
+    pub wake_sensitivity: f32,
+    /// Keep the ~670 MB Parakeet voice model loaded permanently in RAM.
+    pub keep_voice_model_in_memory: bool,
+    /// Minutes of inactivity before unloading Parakeet when `keep_voice_model_in_memory` is off.
+    pub voice_model_unload_minutes: u32,
+    /// Active speech-to-text backend:
+    /// "parakeet", "whisper_base", "whisper_small", "openai_api", "groq_api", "custom_stt".
+    pub stt_backend: String,
+    /// Model name sent to Cloud STT endpoints ("gpt-4o-mini-transcribe", "gpt-4o-transcribe", "whisper-1", "whisper-large-v3-turbo").
+    pub stt_cloud_model: String,
+    /// Custom OpenAI-compatible `/v1/audio/transcriptions` URL when `stt_backend == "custom_stt"`.
+    pub stt_custom_url: String,
+    /// Provider for Flow Eloquent polish/cleanup: "" = follow active Chat provider (or auto), else "ollama", "google", "openai", "openrouter", "anthropic", "lmstudio", "custom".
+    pub cleanup_provider: String,
+    /// Model override for Flow polish/cleanup (e.g. "gemma3:4b" for offline Eloquent mode).
+    pub cleanup_model: String,
+    /// Voice transport: "standard" (STT -> 2-tier Router -> Brain -> TTS) or "live" (bidirectional WS audio).
+    pub voice_transport: String,
+    /// Bidirectional live driver: "gemini_live", "openai_realtime", or "custom_ws".
+    pub live_driver: String,
+    /// Model id for bidirectional live audio ("gemini-2.5-flash-native-audio-preview", "gpt-4o-realtime-preview", etc.).
+    pub live_model: String,
+    /// Custom Realtime WebSocket URL when `live_driver == "custom_ws"`.
+    pub live_custom_url: String,
+    /// Opt-in screen context frames during Live sessions (disabled automatically on text-only models).
+    pub live_screen_share: bool,
+    /// Optional fast classifier model name for Tier 1 of the 2-tier Rust command router (empty = rule fast-path -> active model).
+    pub router_fast_model: String,
 }
 
 impl Default for Prefs {
@@ -139,6 +170,21 @@ impl Default for Prefs {
             voice_output: "system".into(),
             voice_gender: "female".into(),
             one_tap_hands_free: false,
+            wake_phrase: "Minerva".into(),
+            wake_sensitivity: 0.7,
+            keep_voice_model_in_memory: false,
+            voice_model_unload_minutes: 5,
+            stt_backend: "parakeet".into(),
+            stt_cloud_model: "gpt-4o-mini-transcribe".into(),
+            stt_custom_url: String::new(),
+            cleanup_provider: String::new(),
+            cleanup_model: String::new(),
+            voice_transport: "standard".into(),
+            live_driver: "gemini_live".into(),
+            live_model: "gemini-2.5-flash-native-audio-preview-09-2025".into(),
+            live_custom_url: String::new(),
+            live_screen_share: false,
+            router_fast_model: String::new(),
         }
     }
 }

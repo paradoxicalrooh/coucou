@@ -1,8 +1,11 @@
 // Small pieces the Coucou window's pages are drawn with: icons, rows, cards,
 // switches, segmented controls. Same look as the Mac's (FlowHub.swift).
 
-import { h } from "../views/dom";
+import { h, clear } from "../views/dom";
 import { t } from "../i18n/i18n";
+import { Bridge, type ModelInfo } from "../core/bridge";
+import { activeModel, isModelMultimodal, providerDef, rememberModelCapabilities } from "../core/providers";
+import type { Settings } from "../core/state";
 import type { FlowKeyId } from "../core/flow";
 
 /** Stroke icons on a 24×24 grid, standing in for the Mac's SF Symbols. */
@@ -21,6 +24,12 @@ export const HUB_ICONS: Record<string, string> = {
   puzzle: "M9 4h4v2a1.8 1.8 0 1 0 3.6 0V4H20v5.5h-2a1.8 1.8 0 1 0 0 3.6h2V20h-5.5v-2a1.8 1.8 0 1 0-3.6 0v2H4v-6.4h2a1.8 1.8 0 1 0 0-3.6H4V4h5z",
   phone: "M8 2.8h8a1.6 1.6 0 0 1 1.6 1.6v15.2a1.6 1.6 0 0 1-1.6 1.6H8a1.6 1.6 0 0 1-1.6-1.6V4.4A1.6 1.6 0 0 1 8 2.8zM11 18h2",
   wave: "M4 10v4M8 7v10M12 4v16M16 7v10M20 10v4",
+  music: "M10 18.5a2.5 2.5 0 1 1-2.5-2.5A2.5 2.5 0 0 1 10 18.5zm9-2a2.5 2.5 0 1 1-2.5-2.5A2.5 2.5 0 0 1 19 16.5zM10 16V6l9-2v10",
+  clipboard: "M9 4h6v2H9zM7 5H5.5A1.5 1.5 0 0 0 4 6.5v13A1.5 1.5 0 0 0 5.5 21h13a1.5 1.5 0 0 0 1.5-1.5v-13A1.5 1.5 0 0 0 18.5 5H17",
+  bell: "M12 3.5a5 5 0 0 0-5 5v3.8l-1.5 2.4h13L17 12.3V8.5a5 5 0 0 0-5-5zm-2 14.3a2 2 0 0 0 4 0",
+  clock: "M12 4a8 8 0 1 0 0 16 8 8 0 0 0 0-16zm0 3.5v4.8l3 1.8",
+  sun: "M12 7.5a4.5 4.5 0 1 0 0 9 4.5 4.5 0 0 0 0-9zM12 2.5v2M12 19.5v2M4.5 12h-2M21.5 12h-2M5.8 5.8l1.4 1.4M16.8 16.8l1.4 1.4M18.2 5.8l-1.4 1.4M7.2 16.8l-1.4 1.4",
+  camera: "M4 7.5a2 2 0 0 1 2-2h2.2l1.4-1.8h4.8l1.4 1.8H18a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2zM12 9.5a3.2 3.2 0 1 0 0 6.4 3.2 3.2 0 0 0 0-6.4z",
   keyboard: "M3 6.5h18v11H3zM6.5 10h1M10 10h1M13.5 10h1M17 10h.5M7 14h10",
   copy: "M8.5 8.5h11v11.5h-11zM5 15.5V4h11",
   trash: "M5 7h14M10 4h4M7 7l1 13h8l1-13M10 11v6M14 11v6",
@@ -197,4 +206,151 @@ export function shortCount(n: number): string {
   if (n < 10_000) return number(n);
   const k = n / 1000;
   return `${number(k >= 100 ? Math.round(k) : Math.round(k * 10) / 10, 1)} k`;
+}
+
+const uiModelCache = new Map<string, ModelInfo[]>();
+
+/** Distinct active-model summary banner showing Chat, Voice, and Computer & MCP roles. */
+export function modelRolesBanner(settings: Settings): HTMLElement {
+  const chatProvider = providerDef(settings.chatProvider ?? "anthropic");
+  const chatModel = activeModel(settings);
+
+  const voiceProvId = settings.voiceProvider?.trim() || "";
+  const voiceModelId = settings.voiceModel?.trim() || "";
+  const voiceLabel = !voiceProvId && !voiceModelId
+    ? t("Follows Chat ({0})", { 0: `${chatProvider.name} / ${chatModel}` })
+    : `${providerDef((voiceProvId || settings.chatProvider) as typeof settings.chatProvider).name} / ${voiceModelId || chatModel}`;
+
+  const ctrlProvId = settings.controlProvider?.trim() || "";
+  const ctrlModelId = settings.controlModel?.trim() || "";
+  const ctrlLabel = !ctrlProvId && !ctrlModelId
+    ? t("Follows Chat ({0})", { 0: `${chatProvider.name} / ${chatModel}` })
+    : `${providerDef((ctrlProvId || settings.chatProvider) as typeof settings.chatProvider).name} / ${ctrlModelId || chatModel}`;
+
+  const line = (role: string, val: string) =>
+    h("div", { style: "display:flex;align-items:baseline;justify-content:space-between;gap:10px;font-size:11.5px;line-height:1.45" },
+      h("span", { style: "font-weight:600;color:var(--ink-2);flex-shrink:0", text: role }),
+      h("span", { style: "color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right", text: val }),
+    );
+
+  return h("div", {
+    style: "display:flex;flex-direction:column;gap:4px;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:rgba(255,255,255,.03)",
+  },
+    line(t("Chat model"), `${chatProvider.name} / ${chatModel}`),
+    line(t("Voice model"), voiceLabel),
+    line(t("Computer & MCP model"), ctrlLabel),
+  );
+}
+
+/** Searchable model input with scrollable Browse dropdown (non-squashing rows). */
+export function searchableModelField(
+  getProvider: () => string,
+  initialValue: string,
+  placeholder: string,
+  onPick: (val: string) => void,
+  widthPx = 260,
+): HTMLElement {
+  let open = false;
+  let loading = false;
+  let loadError = "";
+
+  const input = h("input", {
+    class: "hub-input",
+    type: "search",
+    value: initialValue,
+    placeholder,
+    style: "flex:1;min-width:0",
+  }) as HTMLInputElement;
+
+  const browseBtn = button(t("Browse"), () => {
+    open = !open;
+    dropdown.style.display = open ? "flex" : "none";
+    if (open) void ensureModels(false);
+  });
+  browseBtn.style.padding = "5px 10px";
+  browseBtn.style.fontSize = "12px";
+
+  const dropdown = h("div", {
+    style: "display:none;flex-direction:column;gap:2px;max-height:175px;overflow-y:auto;border:1px solid var(--hairline);border-radius:10px;padding:4px;background:var(--card, #18181b)",
+  });
+
+  function renderDropdown() {
+    clear(dropdown);
+    const provider = getProvider();
+    if (loading) {
+      dropdown.append(h("div", { class: "hub-hint", style: "padding:6px;text-align:center", text: t("Loading models…") }));
+      return;
+    }
+    if (loadError) {
+      dropdown.append(h("div", { class: "hub-hint", style: "padding:6px", text: t("No models available — type model ID manually.") }));
+      return;
+    }
+    const models = uiModelCache.get(provider) ?? [];
+    const q = (input.value ?? "").trim().toLowerCase();
+    const filtered = q
+      ? models.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
+      : models;
+
+    if (filtered.length === 0) {
+      dropdown.append(h("div", {
+        class: "hub-hint",
+        style: "padding:6px;text-align:center",
+        text: q ? t("No models match \"{0}\"", { 0: input.value.trim() }) : t("No models available — type model ID manually."),
+      }));
+      return;
+    }
+
+    for (const m of filtered) {
+      const mm = m.multimodal ?? isModelMultimodal(provider, m.id);
+      const item = h("button", {
+        type: "button",
+        style: "display:flex;flex-shrink:0;min-height:28px;align-items:center;justify-content:space-between;gap:8px;padding:5px 8px;font-size:12px;border-radius:7px;width:100%;border:0;background:transparent;color:var(--ink);text-align:left;cursor:pointer",
+      });
+      item.append(
+        h("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", text: m.label }),
+        h("span", { style: "font-size:10.5px;opacity:.7;flex-shrink:0", text: mm ? t("Multimodal") : t("Text-only") }),
+      );
+      item.addEventListener("click", () => {
+        input.value = m.id;
+        onPick(m.id);
+        open = false;
+        dropdown.style.display = "none";
+      });
+      dropdown.append(item);
+    }
+  }
+
+  async function ensureModels(force: boolean) {
+    const provider = getProvider();
+    if (!force && uiModelCache.has(provider)) {
+      loadError = "";
+      renderDropdown();
+      return;
+    }
+    loading = true;
+    loadError = "";
+    renderDropdown();
+    try {
+      const models = await Bridge.chatModels(provider);
+      rememberModelCapabilities(provider, models);
+      uiModelCache.set(provider, models);
+    } catch (err) {
+      loadError = String(err);
+    } finally {
+      loading = false;
+      renderDropdown();
+    }
+  }
+
+  input.addEventListener("change", () => {
+    onPick(input.value.trim());
+  });
+  input.addEventListener("input", () => {
+    if (open) renderDropdown();
+  });
+
+  return h("div", { style: `display:flex;flex-direction:column;gap:4px;width:${widthPx}px` },
+    h("div", { style: "display:flex;gap:6px;align-items:center" }, input, browseBtn),
+    dropdown,
+  );
 }

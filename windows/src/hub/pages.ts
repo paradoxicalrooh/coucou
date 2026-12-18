@@ -8,6 +8,7 @@ import { insightsPage } from "./pages/insights";
 import { dictionaryPage, snippetsPage } from "./pages/words";
 import { stylesPage } from "./pages/styles";
 import { flowSettingsPage } from "./pages/flowsettings";
+import { speechPage } from "./pages/speech";
 import { voicePage } from "./pages/voice";
 import { mailBannedPage, mailOverviewPage, mailRulesPage, mailVIPPage } from "./pages/mail";
 
@@ -19,6 +20,7 @@ export const FLOW_PAGE_RENDERERS: Partial<Record<PageId, FlowPageRenderer>> = {
   snippets: snippetsPage,
   styles: stylesPage,
   flowsettings: flowSettingsPage,
+  speech: speechPage,
   voice: voicePage,
   mailOverview: mailOverviewPage,
   mailRules: mailRulesPage,

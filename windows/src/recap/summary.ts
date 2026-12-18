@@ -105,6 +105,7 @@ const AGENT_NAMES: Record<string, string> = {
   agent_codex: "Codex",
   agent_gemini: "Gemini CLI",
   agent_copilot: "Copilot CLI",
+  agent_vscode: "VS Code Agent",
   agent_muse: "Muse Code",
   agent_opencode: "OpenCode",
   agent_amp: "Amp",

@@ -163,7 +163,10 @@ pub async fn models(server: &Server) -> Result<Vec<ModelInfo>, String> {
     if models.is_empty() {
         return Err(tf("No models yet. Download one in {name} first.", &[("name", &t(server.name))]));
     }
-    Ok(models.into_iter().map(|id| ModelInfo { label: id.clone(), id }).collect())
+    Ok(models.into_iter().map(|id| {
+        let mm = crate::openai_compat::is_multimodal_model(server.id, &id);
+        ModelInfo { label: id.clone(), id, multimodal: Some(mm) }
+    }).collect())
 }
 
 /// `GET /v1/models`, chat models only, or why the server can't be reached.
@@ -312,16 +315,142 @@ fn parse_sse_line(line: &str) -> Option<Result<String, String>> {
 }
 
 /// Removes finished `<think>…</think>` blocks (reasoning models such as DeepSeek-R1).
-fn filter_thinking_blocks(text: &str) -> String {
+pub fn filter_thinking_blocks(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(start) = rest.find("<think>") {
-        let Some(len) = rest[start..].find("</think>") else { break };
+        let Some(len) = rest[start..].find("</think>") else {
+            // Unclosed `<think>` block: hide trailing reasoning tokens.
+            out.push_str(&rest[..start]);
+            return out.trim().to_string();
+        };
         out.push_str(&rest[..start]);
         rest = &rest[start + len + "</think>".len()..];
     }
     out.push_str(rest);
     out.trim().to_string()
+}
+
+/// Non-streaming one-shot completion against a local/custom OpenAI-compatible server
+/// (used by Eloquent Flow clean-up and the 2-tier command router).
+pub async fn complete_once(
+    server: &Server,
+    model: &str,
+    system: &str,
+    user: &str,
+    max_tokens: u32,
+    timeout: Duration,
+) -> Result<String, String> {
+    let base = base_url(server)?;
+    let chosen = if model.trim().is_empty() {
+        let models = list(&base, server.key.as_deref()).await?;
+        models.into_iter().next().ok_or_else(|| unreachable(&base))?
+    } else {
+        model.trim().to_string()
+    };
+    let body = json!({
+        "model": chosen,
+        "messages": [
+            { "role": "system", "content": system },
+            { "role": "user", "content": user },
+        ],
+        "stream": false,
+        "max_tokens": max_tokens,
+    });
+    let reply = net::client(&base, timeout)?
+        .post(net::join(&base, "v1/chat/completions"))
+        .header("Authorization", bearer(server.key.as_deref()))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|_| unreachable(&base))?;
+    if !reply.status().is_success() {
+        let body = net::read_capped(reply, net::MAX_ERROR_BODY).await.unwrap_or_default();
+        let detail = net::error_detail(&body);
+        return Err(if detail.is_empty() { format!("{} HTTP error", server.name) } else { detail });
+    }
+    let bytes = net::read_capped(reply, net::MAX_BODY).await?;
+    let parsed: Value = serde_json::from_slice(&bytes).map_err(|_| unreachable(&base))?;
+    let raw = parsed["choices"]
+        .as_array()
+        .and_then(|a| a.first())
+        .and_then(|c| c.pointer("/message/content"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let cleaned = filter_thinking_blocks(raw);
+    if cleaned.is_empty() {
+        return Err(t("No response text."));
+    }
+    Ok(cleaned)
+}
+
+/// Single turn for Voice Brain against a connected local model server (Ollama / LM Studio / custom).
+/// Sends OpenAI-format tools; if the model returns 400 rejecting `tools`, retries without tools.
+pub async fn voice_turn(
+    server: &Server,
+    model: &str,
+    system: &str,
+    messages: &[Value],
+    tools: &[Value],
+) -> Result<Value, String> {
+    let base = base_url(server)?;
+    let chosen = if model.trim().is_empty() {
+        list(&base, server.key.as_deref())
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(|| format!("{}: no chat models available", server.name))?
+    } else {
+        model.trim().to_string()
+    };
+    let mut full_msgs = Vec::with_capacity(messages.len() + 1);
+    full_msgs.push(json!({ "role": "system", "content": system }));
+    full_msgs.extend_from_slice(messages);
+
+    let send = |with_tools: bool| {
+        let mut body = json!({
+            "model": chosen,
+            "messages": full_msgs,
+            "stream": false,
+            "max_tokens": 512,
+        });
+        if with_tools && !tools.is_empty() {
+            body["tools"] = json!(tools);
+        }
+        let endpoint = net::join(&base, "v1/chat/completions");
+        let base_c = base.clone();
+        let auth = bearer(server.key.as_deref());
+        let name = server.name;
+        async move {
+            let reply = net::client(&base_c, Duration::from_secs(60))
+                .map_err(|e| (0u16, e))?
+                .post(endpoint)
+                .header("Authorization", auth)
+                .json(&body)
+                .send()
+                .await
+                .map_err(|_| (0u16, unreachable(&base_c)))?;
+            let status = reply.status().as_u16();
+            let bytes = net::read_capped(reply, net::MAX_BODY).await.map_err(|e| (status, e))?;
+            if !(200..300).contains(&status) {
+                let detail = net::error_detail(&bytes);
+                return Err((status, if detail.is_empty() { format!("{name} HTTP {status}") } else { detail }));
+            }
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|e| (status, format!("{name}: {e}")))?;
+            parsed["choices"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|c| c.get("message"))
+                .cloned()
+                .ok_or_else(|| (0u16, format!("{name}: empty choices")))
+        }
+    };
+
+    match send(true).await {
+        Ok(msg) => Ok(msg),
+        Err((400, _)) if !tools.is_empty() => send(false).await.map_err(|(_, e)| e),
+        Err((_, e)) => Err(e),
+    }
 }
 
 /// For the text shown while streaming: finished blocks go, and so does

@@ -4,15 +4,21 @@ mod agent_hooks;
 mod agents;
 mod agy_approvals;
 mod agy_rules;
+mod capture;
 mod chat;
 mod claude;
 mod claude_code;
 mod cli_relay;
+mod clipboard;
 mod codex_plan;
 mod config_file;
 mod desktop;
+mod desktop_control;
+mod devices;
+mod environment;
 mod files;
 mod flow;
+mod focus;
 mod github;
 mod herdr;
 mod hooks;
@@ -25,14 +31,18 @@ mod launch;
 mod local_chat;
 mod log;
 mod mail;
+mod mcp;
+mod media;
 mod net;
 mod notes;
+mod notifications;
 mod openai_compat;
 mod phone_link;
 mod pipe;
 mod platform;
 #[cfg(target_os = "linux")]
 mod portal;
+mod privacy;
 mod recap;
 mod secrets;
 mod session_window;
@@ -41,8 +51,11 @@ mod shortcuts;
 mod sounds;
 mod speech;
 mod spotify;
+mod system;
+mod terminal;
 mod tray;
 mod update;
+mod usage;
 mod voice;
 #[cfg(windows)]
 mod webview_drop;
@@ -142,7 +155,14 @@ fn save_settings(app: AppHandle, shared: State<Shared>, settings: Settings) {
         island::apply_geometry(&app, &settings.screen, collapsed.then_some(size));
     }
     integrations::settings_saved(&app, &settings.active_integrations);
-    spotify::sync(&app, &settings.active_integrations);
+    launch::sync_settings(&settings);
+    clipboard::history::sync_settings(&settings);
+    focus::sync_settings(&settings);
+    devices::sync_settings(&settings);
+    notifications::sync_settings(&settings);
+    desktop_control::sync_hud_exclusion(&app, settings.desktop_control.enabled && settings.desktop_control.exclude_coucou_windows);
+    voice::sync(&app);
+    spotify::sync_with_settings(&app, &settings);
     whatsapp::sync(&settings.active_integrations);
     if shortcuts_changed {
         shortcuts::apply(&app, &settings.shortcuts);
@@ -191,6 +211,10 @@ fn set_collapsed(app: AppHandle, shared: State<Shared>, collapsed: bool, width: 
     island::refresh_click_through(&app, &shared.gate);
     shared.gate.set_active(!collapsed);
     platform::set_pointer_watch(!collapsed);
+    privacy::set_collapsed(collapsed);
+    if let Some(win) = island::window(&app) {
+        webview_memory::set_low(&win, collapsed);
+    }
 }
 
 /// The front end pushes the island shape; Rust decides click-through from it.
@@ -655,7 +679,16 @@ fn secret_set(app: AppHandle, key: String, value: String) -> Result<(), String> 
     }
     let before = (key == "github-token").then(|| secrets::get(&key));
     secrets::set(&key, &value)?;
-    if key == claude::KEY {
+    if matches!(
+        key.as_str(),
+        k if k == claude::KEY
+            || k == "openai-api-key"
+            || k == "google-api-key"
+            || k == "openrouter-api-key"
+            || k == "groq-api-key"
+            || k == "stt-api-key"
+            || k == "live-api-key"
+    ) {
         voice::sync(&app);
     }
     if let Some(before) = before {
@@ -677,7 +710,16 @@ fn secret_set(app: AppHandle, key: String, value: String) -> Result<(), String> 
 fn secret_clear(app: AppHandle, key: String) -> Result<(), String> {
     let had = key == "github-token" && secrets::present(&key);
     secrets::clear(&key)?;
-    if key == claude::KEY {
+    if matches!(
+        key.as_str(),
+        k if k == claude::KEY
+            || k == "openai-api-key"
+            || k == "google-api-key"
+            || k == "openrouter-api-key"
+            || k == "groq-api-key"
+            || k == "stt-api-key"
+            || k == "live-api-key"
+    ) {
         voice::sync(&app);
     }
     if had {
@@ -939,6 +981,7 @@ pub fn run() {
             launch::launch_session,
             launch::pick_folder,
             launch::drop_into_session,
+            terminal::agents::list_agent_profiles,
             open_claude_desktop,
             open_file_in_vscode,
             quit_app,
@@ -952,6 +995,9 @@ pub fn run() {
             status_line_preview,
             status_line_apply,
             codex_plan_usage,
+            usage::antigravity::antigravity_plan_usage,
+            system::stats::set_system_stats_active,
+            system::stats::get_system_stats,
             approval_decision,
             approval_answer,
             approval_ack,
@@ -1037,6 +1083,43 @@ pub fn run() {
             spotify::spotify_control,
             spotify::spotify_open,
             spotify::spotify_installed,
+            media::volume::get_system_volume,
+            media::volume::set_system_volume,
+            media::volume::adjust_system_volume,
+            media::lyrics::get_track_lyrics,
+            media::visualizer::set_music_visualizer_active,
+            clipboard::history::clipboard_list,
+            clipboard::history::clipboard_copy,
+            clipboard::history::clipboard_toggle_keep,
+            clipboard::history::clipboard_delete,
+            clipboard::history::clipboard_clear,
+            focus::engine::focus_state,
+            focus::engine::focus_start,
+            focus::engine::focus_pause,
+            focus::engine::focus_reset,
+            focus::engine::focus_skip,
+            focus::engine::focus_add_task,
+            focus::engine::focus_toggle_task,
+            focus::engine::focus_delete_task,
+            focus::engine::stopwatch_toggle,
+            focus::engine::stopwatch_reset,
+            devices::bluetooth::bluetooth_devices,
+            notifications::win_toast::notification_list,
+            notifications::win_toast::toast_listener_status,
+            environment::weather::weather_fetch,
+            environment::brightness::get_brightness,
+            environment::brightness::set_brightness,
+            privacy::sensors::set_privacy_active,
+            privacy::sensors::privacy_indicators,
+            capture::screenshot::capture_fullscreen,
+            capture::screenshot::capture_area,
+            capture::screenshot::capture_history_list,
+            capture::screenshot::capture_copy_image,
+            capture::screenshot::capture_open_file,
+            capture::screenshot::capture_delete,
+            capture::recorder::capture_record_start,
+            capture::recorder::capture_record_stop,
+            capture::recorder::capture_recorder_status,
             whatsapp::whatsapp_island,
             whatsapp::whatsapp_open,
             whatsapp::whatsapp_close,
@@ -1065,7 +1148,10 @@ pub fn run() {
             flow::flow_copy,
             flow::flow_paste_again,
             flow::flow_models_download,
+            flow::flow_model_download,
             flow::flow_models_remove,
+            flow::flow_model_remove,
+            flow::flow_voice_edit,
             flow::pill_state,
             flow::pill_hot,
             flow::pill_hover,
@@ -1083,6 +1169,14 @@ pub fn run() {
             notes::notes_export,
             voice::voice_done,
             voice::voice_say_native,
+            voice::voice_chat_toggle,
+            voice::voice_chat_active,
+            voice::router::voice_route_info,
+            desktop_control::desktop_control_abort,
+            desktop_control::desktop_control_reset,
+            desktop_control::desktop_control_confirm,
+            desktop_control::desktop_control_snapshot,
+            mcp::mcp_config_json,
             update::update_status,
             update::update_set_consent,
             update::update_check,
@@ -1105,6 +1199,10 @@ pub fn run() {
             desktop::setup(&handle);
             flow::setup(&handle);
             notes::setup(&handle);
+            desktop_control::sync_hud_exclusion(
+                &handle,
+                loaded.desktop_control.enabled && loaded.desktop_control.exclude_coucou_windows,
+            );
 
             if let Some(win) = island::window(&handle) {
                 // Where Tauri takes the drop itself (Linux), its paths are the
@@ -1130,17 +1228,29 @@ pub fn run() {
             island::spawn_cursor_poll(handle.clone(), gate.clone());
 
             log::line(format!("--- Coucou {} started ---", env!("CARGO_PKG_VERSION")));
+            launch::sync_settings(&loaded);
+            clipboard::history::sync_settings(&loaded);
+            clipboard::history::start_watcher(handle.clone());
+            focus::sync_settings(&loaded);
+            focus::start_poller(handle.clone());
+            devices::sync_settings(&loaded);
+            devices::start_watcher(handle.clone());
+            notifications::sync_settings(&loaded);
+            notifications::start_listener(handle.clone());
+            privacy::start_poller(handle.clone());
             hooks::ensure_hook_exe(&handle);
             pipe::start(handle.clone());
             phone_link::start_if_enabled(&handle);
             integrations::start(handle.clone());
             mail::start(handle.clone());
-            spotify::sync(&handle, &loaded.active_integrations);
+            spotify::sync_with_settings(&handle, &loaded);
             // WhatsApp (experimental): nothing runs unless it is turned on and its pill is active.
             whatsapp::start(&handle, &loaded.active_integrations);
             shortcuts::apply(&handle, &loaded.shortcuts);
             // New versions: nothing goes to GitHub until the user agrees (update.rs).
             update::start(handle.clone());
+            usage::antigravity::start_poller(handle.clone());
+            system::stats::start_poller(handle.clone());
             if loaded.autostart {
                 // Login items written before 0.5 start Coucou without --autostart:
                 // writing it again adds it, so the window stays hidden at login.
@@ -1163,6 +1273,14 @@ pub fn run() {
                 whatsapp::shutdown();
             }
         });
+}
+
+pub fn run_mcp_stdio() {
+    mcp::run_stdio();
+}
+
+pub fn mcp_config_text() -> String {
+    mcp::print_config_json()
 }
 
 #[cfg(test)]

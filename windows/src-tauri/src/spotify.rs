@@ -19,8 +19,12 @@
 // The MPRIS parts below are only reached from the Linux client and the tests.
 #![cfg_attr(not(target_os = "linux"), allow(dead_code))]
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Serialize;
 use tauri::AppHandle;
+
+static UNIVERSAL_SMTC: AtomicBool = AtomicBool::new(true);
 
 pub const PILL_ID: &str = "integration_spotify";
 /// Where "Get Spotify" leads when it isn't installed.
@@ -122,6 +126,10 @@ pub struct PlayerState {
     pub repeat: bool,
     /// 0…100.
     pub volume: i32,
+    /// Raw SMTC app identifier (e.g. `Spotify.exe`, `chrome.exe`, `AppleMusic...`).
+    pub source_app: Option<String>,
+    /// Friendly source app name shown in the Music view.
+    pub source_label: Option<String>,
 }
 
 impl Default for PlayerState {
@@ -136,8 +144,44 @@ impl Default for PlayerState {
             shuffle: false,
             repeat: false,
             volume: 50,
+            source_app: None,
+            source_label: None,
         }
     }
+}
+
+/// Maps a Windows SMTC `SourceAppUserModelId` to a clean display label.
+pub fn friendly_source_label(app_id: &str) -> String {
+    let lower = app_id.to_ascii_lowercase();
+    if lower.contains("spotify") {
+        return "Spotify".into();
+    }
+    if lower.contains("applemusic") || lower.contains("itunes") || lower.contains("apple.music") {
+        return "Apple Music".into();
+    }
+    if lower.contains("vlc") {
+        return "VLC".into();
+    }
+    if lower.contains("chrome") {
+        return "Chrome".into();
+    }
+    if lower.contains("msedge") || lower.contains("edge") {
+        return "Edge".into();
+    }
+    if lower.contains("firefox") {
+        return "Firefox".into();
+    }
+    if lower.contains("brave") {
+        return "Brave".into();
+    }
+    if lower.contains("opera") {
+        return "Opera".into();
+    }
+    if lower.contains("zunemusic") || lower.contains("mediaplayer") {
+        return "Media Player".into();
+    }
+    let clean = app_id.rsplit(['\\', '/', '!']).next().unwrap_or(app_id);
+    clean.strip_suffix(".exe").or_else(|| clean.strip_suffix(".EXE")).unwrap_or(clean).to_string()
 }
 
 /// What a change touched, so the caller knows what to read next.
@@ -493,10 +537,24 @@ pub fn spotify_installed() -> bool {
     }
 }
 
-/// Starts the listener when the pill is declared, stops it when it is not.
+/// Starts the listener when the pill is declared or universal Music settings are on.
 /// Called at launch and after every settings save.
 pub fn sync(app: &AppHandle, active_integrations: &[String]) {
     let on = active_integrations.iter().any(|id| id == PILL_ID);
+    start_or_stop(app, on);
+}
+
+pub fn sync_with_settings(app: &AppHandle, settings: &crate::settings::Settings) {
+    let prev_univ = UNIVERSAL_SMTC.swap(settings.music.universal_smtc, Ordering::Relaxed);
+    let on = settings.music.enabled || settings.active_integrations.iter().any(|id| id == PILL_ID);
+    start_or_stop(app, on);
+    if on && prev_univ != settings.music.universal_smtc {
+        #[cfg(windows)]
+        win::rebind();
+    }
+}
+
+fn start_or_stop(app: &AppHandle, on: bool) {
     #[cfg(target_os = "linux")]
     linux::sync(app, on);
     #[cfg(windows)]
@@ -1595,11 +1653,41 @@ mod win {
         })
     }
 
+    pub fn rebind() {
+        if let Some(tx) = SHARED.lock().unwrap().wake.as_ref() {
+            let _ = tx.send(Wake::Sessions);
+        }
+    }
+
     fn find_session(manager: &Manager) -> Option<Session> {
         let sessions = manager.GetSessions().ok()?;
-        (0..sessions.Size().ok()?)
+        let list: Vec<Session> = (0..sessions.Size().ok()?)
             .filter_map(|i| sessions.GetAt(i).ok())
-            .find(|s| s.SourceAppUserModelId().is_ok_and(|id| is_spotify_app(&id.to_string_lossy())))
+            .collect();
+        if !UNIVERSAL_SMTC.load(Ordering::Relaxed) {
+            return list
+                .into_iter()
+                .find(|s| s.SourceAppUserModelId().is_ok_and(|id| is_spotify_app(&id.to_string_lossy())));
+        }
+        let is_playing = |s: &Session| {
+            s.GetPlaybackInfo()
+                .and_then(|info| info.PlaybackStatus())
+                .is_ok_and(|st| st == Status::Playing)
+        };
+        let is_spotify = |s: &Session| {
+            s.SourceAppUserModelId()
+                .is_ok_and(|id| is_spotify_app(&id.to_string_lossy()))
+        };
+        if let Some(sp_playing) = list.iter().find(|s| is_spotify(s) && is_playing(s)) {
+            return Some(sp_playing.clone());
+        }
+        if let Some(any_playing) = list.iter().find(|s| is_playing(s)) {
+            return Some(any_playing.clone());
+        }
+        if let Ok(current) = manager.GetCurrentSession() {
+            return Some(current);
+        }
+        list.into_iter().next()
     }
 
     // ── Reading ───────────────────────────────────────────────────────────────
@@ -1642,8 +1730,17 @@ mod win {
     }
 
     fn read_and_emit(app: &AppHandle, generation: u64, session: Option<&Session>) {
+        let source_app = session
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|id| id.to_string_lossy());
         let read = session.and_then(|s| snapshot(s).ok());
-        let volume = read.as_ref().and_then(|_| spotify_volume());
+        let volume = read.as_ref().and_then(|_| {
+            if source_app.as_deref().is_some_and(is_spotify_app) {
+                spotify_volume().or_else(crate::media::volume::get_system_volume)
+            } else {
+                crate::media::volume::get_system_volume()
+            }
+        });
         let now = now_ms();
         let (state, props) = {
             let mut s = SHARED.lock().unwrap();
@@ -1656,6 +1753,8 @@ mod win {
                     s.state.installed = true;
                     s.state.track = snap.track;
                     s.state.playing = snap.playing;
+                    s.state.source_label = source_app.as_deref().map(friendly_source_label);
+                    s.state.source_app = source_app;
                     // The position was true when Windows last updated it; while
                     // playing, the page runs it on from there.
                     let at = snap.updated_at.filter(|&t| t <= now).unwrap_or(now);
@@ -1670,6 +1769,8 @@ mod win {
                 None => {
                     s.state.running = false;
                     s.state.installed = installed();
+                    s.state.source_app = None;
+                    s.state.source_label = None;
                     s.state.clear(now);
                     None
                 }
@@ -1831,7 +1932,13 @@ mod win {
             } else {
                 MediaPlaybackAutoRepeatMode::None
             })),
-            "volume" => set_spotify_volume(v),
+            "volume" => {
+                if state.source_app.as_deref().is_some_and(is_spotify_app) && set_spotify_volume(v) {
+                    true
+                } else {
+                    crate::media::volume::set_system_volume(v.round() as i32).is_some()
+                }
+            }
             _ => false,
         };
         if !done {

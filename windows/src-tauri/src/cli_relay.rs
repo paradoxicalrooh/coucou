@@ -187,7 +187,7 @@ pub fn models(provider: &str) -> Vec<ModelInfo> {
         return claude_code::models();
     }
     let tool = installed(provider).map(|(cli, _)| cli).unwrap_or(clis_for(provider)[0]);
-    vec![ModelInfo { id: String::new(), label: tf("The model chosen in {tool}", &[("tool", tool.name())]) }]
+    vec![ModelInfo { id: String::new(), label: tf("The model chosen in {tool}", &[("tool", tool.name())]), multimodal: None }]
 }
 
 // ── One run ───────────────────────────────────────────────────────────────────

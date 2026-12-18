@@ -530,6 +530,12 @@ export class BotEngine {
     this.morph = 0;
   }
 
+  private character: "mochi" | "visor" = "mochi";
+
+  setCharacter(next: "mochi" | "visor") {
+    this.character = next === "visor" ? "visor" : "mochi";
+  }
+
   /**
    * Dresses Mochi. Animated: the old outfit leaves (180 ms), the new one drops
    * in (350 ms) and Mochi does a little squash — BotEngine.setOutfit on macOS.
@@ -795,6 +801,10 @@ export class BotEngine {
    * `w`×`h` CSS pixels (the caller has already applied the DPR transform).
    */
   draw(x: CanvasRenderingContext2D, W: number, H: number) {
+    if (this.character === "visor") {
+      this.drawVisorBot(x, W, H);
+      return;
+    }
     const R = W * 0.3;
     const rx = R * 1.14;
     const ry = R * 0.88;
@@ -885,6 +895,121 @@ export class BotEngine {
   private get pumpkinAlpha(): number {
     if (this.isMini || this.outfit !== "pumpkin") return 0;
     return Math.min(1, this.outfitPresence * 2.5) * (1 - this.morph);
+  }
+
+  /**
+   * Purple Visor Bot: translucent outer bubble, rounded purple head, dark
+   * visor screen, glowing purple eyes that blink and track the cursor, cheek
+   * dots, and two floating purple orb hands.
+   */
+  private drawVisorBot(x: CanvasRenderingContext2D, W: number, H: number) {
+    const R = W * 0.3;
+    const cx = W / 2 + this.ox * R;
+    const cy = H / 2 + this.particleOverhang / 2 + this.oy * R + R * 0.04;
+    const t = performance.now() / 1000;
+
+    // Floating purple orb hands
+    const handBob = Math.sin(t * 3.1) * R * 0.08;
+    const handLift = this.state === "thinking" || this.state === "searching" ? -R * 0.14 : 0;
+    const handR = R * 0.22;
+    for (const side of [-1, 1]) {
+      const hx = cx + side * R * 1.38;
+      const hy = cy + handBob * side + handLift;
+      const hg = x.createRadialGradient(hx - handR * 0.3, hy - handR * 0.3, handR * 0.1, hx, hy, handR);
+      hg.addColorStop(0, "#a78bfa");
+      hg.addColorStop(0.55, "#6d28d9");
+      hg.addColorStop(1, "#4c1d95");
+      x.fillStyle = hg;
+      x.beginPath();
+      x.arc(hx, hy, handR, 0, Math.PI * 2);
+      x.fill();
+    }
+
+    x.save();
+    x.translate(cx, cy);
+    if (this.tilt !== 0) x.rotate(this.tilt);
+    x.scale(this.sx, this.sy);
+
+    // Translucent outer glass bubble
+    const bubbleR = R * 1.15;
+    const bg = x.createRadialGradient(-bubbleR * 0.25, -bubbleR * 0.35, bubbleR * 0.1, 0, 0, bubbleR);
+    bg.addColorStop(0, "rgba(255, 255, 255, 0.24)");
+    bg.addColorStop(0.65, "rgba(196, 181, 253, 0.12)");
+    bg.addColorStop(1, "rgba(139, 92, 246, 0.22)");
+    x.fillStyle = bg;
+    x.beginPath();
+    x.arc(0, 0, bubbleR, 0, Math.PI * 2);
+    x.fill();
+    x.strokeStyle = "rgba(255, 255, 255, 0.26)";
+    x.lineWidth = Math.max(1, R * 0.04);
+    x.stroke();
+
+    // Rounded-square purple head
+    const hw = R * 1.62;
+    const hh = R * 1.32;
+    const hr = R * 0.42;
+    const hg = x.createLinearGradient(0, -hh / 2, 0, hh / 2);
+    hg.addColorStop(0, "#8b5cf6");
+    hg.addColorStop(0.55, "#6d28d9");
+    hg.addColorStop(1, "#4c1d95");
+    x.fillStyle = hg;
+    x.beginPath();
+    x.roundRect(-hw / 2, -hh / 2, hw, hh, hr);
+    x.fill();
+    x.strokeStyle = "rgba(255, 255, 255, 0.22)";
+    x.lineWidth = Math.max(1, R * 0.035);
+    x.stroke();
+
+    // Tiny purple cheek dots
+    x.fillStyle = "#d946ef";
+    for (const side of [-1, 1]) {
+      x.beginPath();
+      x.arc(side * hw * 0.34, hh * 0.28, R * 0.065, 0, Math.PI * 2);
+      x.fill();
+    }
+
+    // Dark rounded-oval visor screen
+    const vw = hw * 0.78;
+    const vh = hh * 0.56;
+    const vy = -hh * 0.06;
+    x.fillStyle = "#09090d";
+    x.beginPath();
+    x.roundRect(-vw / 2, vy - vh / 2, vw, vh, vh * 0.44);
+    x.fill();
+
+    // Glowing purple eyes tracking yaw/pitch + blinking
+    const lookX = Math.sin(this.yaw) * vw * 0.16;
+    const lookY = Math.sin(this.pitch) * vh * 0.18;
+    const eyeSpace = vw * 0.21;
+    const open = this.state === "sleeping" ? 0 : Math.sin(t * 1.1) > 0.985 ? 0.1 : 1;
+    const eyeW = R * 0.22;
+    const eyeH = Math.max(2, R * 0.28 * open);
+    const sleeping = this.state === "sleeping";
+
+    x.save();
+    x.shadowColor = "#a855f7";
+    x.shadowBlur = R * 0.28;
+    x.fillStyle = "#c084fc";
+    x.strokeStyle = "#c084fc";
+    x.lineCap = "round";
+
+    for (const side of [-1, 1]) {
+      const ex = side * eyeSpace + lookX;
+      const ey = vy + lookY;
+      if (sleeping || open < 0.15) {
+        x.lineWidth = Math.max(1.8, R * 0.09);
+        x.beginPath();
+        x.moveTo(ex - eyeW * 0.55, ey);
+        x.lineTo(ex + eyeW * 0.55, ey);
+        x.stroke();
+      } else {
+        x.beginPath();
+        x.roundRect(ex - eyeW / 2, ey - eyeH / 2, eyeW, eyeH, eyeW * 0.45);
+        x.fill();
+      }
+    }
+    x.restore();
+    x.restore();
   }
 
   private drawBody(x: CanvasRenderingContext2D, body: Path2D, R: number, rx: number, ry: number) {

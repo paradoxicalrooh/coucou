@@ -64,6 +64,8 @@ pub struct Settings {
     /// season), "none" or an outfit id — the Mac's raw values. The island reads
     /// anything it doesn't know as "auto", so the value is stored as it comes.
     pub mochi_outfit: String,
+    #[serde(default = "default_bot_character")]
+    pub bot_character: String,
     /// A colour of the user's own for a pill's Mochi, by pill ID ("#RRGGBB"),
     /// picked in Settings → Active pills. Empty means the catalog's colours.
     /// Kept as it comes, like `mochi_outfit`: src/core/pill-colors.ts reads
@@ -122,6 +124,200 @@ pub struct Settings {
     /// (agy_approvals.rs). Off by default; owned by the Rust side like `phone_link`, so
     /// what a webview sends back is ignored. The Mac's key is the same.
     pub agy_approvals_enabled: bool,
+    /// Settings → Agents → Default terminal CLI: which agent `notch > terminal` spawns
+    /// (`claude`, `antigravity`, `codex`, `gemini`, `cursor`, `copilot`, `opencode`, `custom`).
+    pub default_terminal_agent: String,
+    /// Custom CLI executable / command when `default_terminal_agent == "custom"`.
+    pub custom_terminal_command: String,
+    /// Optional space-separated arguments for the custom CLI.
+    pub custom_terminal_args: String,
+    /// Show the Antigravity plan pill (5 h / weekly limits from `agy --print /usage`).
+    pub show_antigravity_plan_in_notch: bool,
+    /// Show the compact System Stats strip inside the Home view.
+    pub show_system_stats_in_home: bool,
+    /// Let Mochi react to CPU, RAM, battery and work streak (Machine Vitals).
+    pub show_machine_vitals: bool,
+    /// Settings → Music: universal SMTC, scroll-to-volume, visualizer style, live lyrics.
+    pub music: MusicSettings,
+    /// Settings → Clipboard: daily clipboard history + ClipKeeper retention.
+    pub clipboard: ClipboardSettings,
+    /// Settings → Notifications: Windows toast banners, Bluetooth connect banners & privacy indicators.
+    pub bell: BellSettings,
+    /// Settings → Focus: Coucoudoro Pomodoro timer durations and compact countdown.
+    pub focus: FocusSettings,
+    /// Settings → Weather: city, auto-location and unit.
+    pub weather: WeatherSettings,
+    /// Settings → Capture: save folder, 30-day history, clipboard auto-copy, ffmpeg path.
+    pub capture: CaptureSettings,
+    /// Settings → General → Look: ASCII Mochi & square Terminal aesthetic (ported from origin/terminal-theme).
+    pub terminal_theme: bool,
+    /// Optional dedicated provider for Voice answers (empty = follow `chat_provider`).
+    pub voice_provider: String,
+    /// Optional dedicated model for Voice answers (empty = follow active Chat model).
+    pub voice_model: String,
+    /// Optional dedicated provider for Computer & MCP control (empty = follow `chat_provider`).
+    pub control_provider: String,
+    /// Optional dedicated model for Computer & MCP control (empty = follow active Chat model).
+    pub control_model: String,
+    /// Settings → Computer Control: gated DeskDive-style UI Automation, capture, and input control.
+    pub desktop_control: DesktopControlSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct DesktopControlSettings {
+    /// "auto" | "balanced" | "strict"
+    pub enabled: bool,
+    pub mode: String,
+    pub exclude_coucou_windows: bool,
+    pub max_steps: u32,
+}
+
+impl Default for DesktopControlSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            mode: "balanced".into(),
+            exclude_coucou_windows: true,
+            max_steps: 12,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CaptureSettings {
+    pub enabled: bool,
+    pub copy_to_clipboard: bool,
+    pub retention_days: u32,
+    pub save_folder: String,
+    pub record_system_audio: bool,
+    pub record_mic: bool,
+    pub ffmpeg_path: String,
+}
+
+impl Default for CaptureSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            copy_to_clipboard: true,
+            retention_days: 30,
+            save_folder: String::new(),
+            record_system_audio: false,
+            record_mic: false,
+            ffmpeg_path: String::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct BellSettings {
+    pub enabled: bool,
+    pub toast_banners_enabled: bool,
+    pub bluetooth_banner_enabled: bool,
+    pub show_privacy_indicators: bool,
+}
+
+impl Default for BellSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            toast_banners_enabled: true,
+            bluetooth_banner_enabled: true,
+            show_privacy_indicators: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FocusSettings {
+    pub work_minutes: u32,
+    pub short_break_minutes: u32,
+    pub long_break_minutes: u32,
+    pub rounds_before_long_break: u32,
+    pub auto_start_breaks: bool,
+    pub show_compact_timer: bool,
+}
+
+impl Default for FocusSettings {
+    fn default() -> Self {
+        Self {
+            work_minutes: 25,
+            short_break_minutes: 5,
+            long_break_minutes: 15,
+            rounds_before_long_break: 4,
+            auto_start_breaks: true,
+            show_compact_timer: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WeatherSettings {
+    pub enabled: bool,
+    pub auto_locate: bool,
+    pub city: String,
+    pub unit: String,
+}
+
+impl Default for WeatherSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_locate: false,
+            city: String::new(),
+            unit: "c".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ClipboardSettings {
+    pub enabled: bool,
+    pub retention_days: u32,
+    pub max_items: usize,
+    pub paste_on_enter: bool,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            retention_days: 30,
+            max_items: 200,
+            paste_on_enter: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct MusicSettings {
+    pub enabled: bool,
+    pub universal_smtc: bool,
+    pub scroll_volume_enabled: bool,
+    pub scroll_volume_step: i32,
+    pub artwork_style: String,
+    pub live_lyrics_enabled: bool,
+    pub word_by_word_lyrics_enabled: bool,
+}
+
+impl Default for MusicSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            universal_smtc: true,
+            scroll_volume_enabled: true,
+            scroll_volume_step: 2,
+            artwork_style: "aurora".into(),
+            live_lyrics_enabled: false,
+            word_by_word_lyrics_enabled: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +339,10 @@ pub struct DesktopSpot {
 
 fn default_model() -> String {
     crate::claude::DEFAULT_MODEL.to_string()
+}
+
+fn default_bot_character() -> String {
+    "mochi".into()
 }
 
 impl Default for Settings {
@@ -177,6 +377,7 @@ impl Default for Settings {
             custom_url: String::new(),
             shortcuts: Default::default(),
             mochi_outfit: "auto".into(),
+            bot_character: "mochi".into(),
             pill_colors: BTreeMap::new(),
             language: String::new(),
             desktop_mochi: DesktopMochiPref::default(),
@@ -195,6 +396,24 @@ impl Default for Settings {
             show_clock: false,
             closed_island: "mochi".into(),
             agy_approvals_enabled: false,
+            default_terminal_agent: "claude".into(),
+            custom_terminal_command: String::new(),
+            custom_terminal_args: String::new(),
+            show_antigravity_plan_in_notch: false,
+            show_system_stats_in_home: true,
+            show_machine_vitals: true,
+            music: MusicSettings::default(),
+            clipboard: ClipboardSettings::default(),
+            bell: BellSettings::default(),
+            focus: FocusSettings::default(),
+            weather: WeatherSettings::default(),
+            capture: CaptureSettings::default(),
+            terminal_theme: false,
+            voice_provider: String::new(),
+            voice_model: String::new(),
+            control_provider: String::new(),
+            control_model: String::new(),
+            desktop_control: DesktopControlSettings::default(),
         }
     }
 }
@@ -481,6 +700,7 @@ mod tests {
   "customUrl": "https://llm.example.com",
   "shortcuts": { "openChat": { "keys": "Ctrl+Shift+K", "enabled": false } },
   "mochiOutfit": "witchHat",
+  "botCharacter": "visor",
   "pillColors": { "integration_claude": "#2DD4BF" },
   "language": "pt-BR",
   "desktopMochi": { "onDesktop": true, "spot": { "x": 1500.5, "y": -300.0, "space": "screen" } },
@@ -498,7 +718,68 @@ mod tests {
   "phoneRelayUrl": "wss://relay.example.workers.dev",
   "showClock": true,
   "closedIsland": "music",
-  "agyApprovalsEnabled": true
+  "agyApprovalsEnabled": true,
+  "defaultTerminalAgent": "antigravity",
+  "customTerminalCommand": "my-cli",
+  "customTerminalArgs": "--fast",
+  "showAntigravityPlanInNotch": true,
+  "showSystemStatsInHome": false,
+  "showMachineVitals": false,
+  "music": {
+    "enabled": false,
+    "universalSmtc": false,
+    "scrollVolumeEnabled": false,
+    "scrollVolumeStep": 6,
+    "artworkStyle": "spectrum",
+    "liveLyricsEnabled": false,
+    "wordByWordLyricsEnabled": false
+  },
+  "clipboard": {
+    "enabled": true,
+    "retentionDays": 14,
+    "maxItems": 100,
+    "pasteOnEnter": true
+  },
+  "bell": {
+    "enabled": false,
+    "toastBannersEnabled": false,
+    "bluetoothBannerEnabled": false,
+    "showPrivacyIndicators": false
+  },
+  "focus": {
+    "workMinutes": 45,
+    "shortBreakMinutes": 10,
+    "longBreakMinutes": 20,
+    "roundsBeforeLongBreak": 3,
+    "autoStartBreaks": false,
+    "showCompactTimer": false
+  },
+  "weather": {
+    "enabled": true,
+    "autoLocate": true,
+    "city": "Tokyo",
+    "unit": "f"
+  },
+  "capture": {
+    "enabled": false,
+    "copyToClipboard": false,
+    "retentionDays": 7,
+    "saveFolder": "C:\\Captures",
+    "recordSystemAudio": true,
+    "recordMic": true,
+    "ffmpegPath": "C:\\ffmpeg\\ffmpeg.exe"
+  },
+  "terminalTheme": true,
+  "voiceProvider": "",
+  "voiceModel": "",
+  "controlProvider": "",
+  "controlModel": "",
+  "desktopControl": {
+    "enabled": true,
+    "mode": "strict",
+    "excludeCoucouWindows": false,
+    "maxSteps": 8
+  }
 }"##;
 
     fn custom() -> Value {
@@ -1014,6 +1295,7 @@ mod tests {
                 "customUrl",
                 "shortcuts",
                 "mochiOutfit",
+                "botCharacter",
                 "pillColors",
                 "language",
                 "desktopMochi",
@@ -1032,6 +1314,24 @@ mod tests {
                 "showClock",
                 "closedIsland",
                 "agyApprovalsEnabled",
+                "defaultTerminalAgent",
+                "customTerminalCommand",
+                "customTerminalArgs",
+                "showAntigravityPlanInNotch",
+                "showSystemStatsInHome",
+                "showMachineVitals",
+                "music",
+                "clipboard",
+                "bell",
+                "focus",
+                "weather",
+                "capture",
+                "terminalTheme",
+                "voiceProvider",
+                "voiceModel",
+                "controlProvider",
+                "controlModel",
+                "desktopControl",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

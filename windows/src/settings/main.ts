@@ -4,13 +4,24 @@
 // island's settings are drawn here, one Notch page at a time.
 
 import "./settings.css";
-import { Bridge, onEvent, type HookPreview, type HookStatus, type ShortcutsReport, type SubscriptionStatus } from "../core/bridge";
-import { CUSTOM_SERVER_KEY, providerDef, urlExposure } from "../core/providers";
+import { Bridge, onEvent, type HookPreview, type HookStatus, type ModelInfo, type ShortcutsReport, type SubscriptionStatus } from "../core/bridge";
+import { CUSTOM_SERVER_KEY, PROVIDERS, activeModel, isModelMultimodal, providerDef, rememberModelCapabilities, urlExposure, withModel, type ProviderId } from "../core/providers";
 import {
   ISLAND_SHORTCUTS, SHORTCUTS, SHORTCUT_TEXT, activeKeys, displayKeys, duplicates, effective,
   recordPress, type Binding,
 } from "../core/shortcuts";
-import { DEFAULT_SETTINGS, type Settings } from "../core/state";
+import {
+  DEFAULT_BELL_SETTINGS,
+  DEFAULT_CAPTURE_SETTINGS,
+  DEFAULT_CLIPBOARD_SETTINGS,
+  DEFAULT_FOCUS_SETTINGS,
+  DEFAULT_MUSIC_SETTINGS,
+  DEFAULT_SETTINGS,
+  DEFAULT_WEATHER_SETTINGS,
+  normalizeArtworkStyle,
+  type ArtworkStyle,
+  type Settings,
+} from "../core/state";
 import { closedIsland } from "../core/closed";
 import type { UpdateStatus } from "../core/update";
 import { SOUND_NAMES } from "../core/sound";
@@ -19,11 +30,14 @@ import {
   sanitizeDeclared, toggleDeclared, type PillDefinition,
 } from "../core/pills";
 import { h, clear } from "../views/dom";
+import { DEFAULT_ACCENTS, drawSeekbarCanvas } from "../core/music_art";
 import { startHub, type PageId } from "../hub/shell";
+import { modelRolesBanner } from "../hub/ui";
 import { FLOW_PAGE_RENDERERS } from "../hub/pages";
 import { claudeModelControl } from "./claude-models";
-import { agentsSection } from "./agents";
+import { agentsSection, terminalCliSection } from "./agents";
 import { phoneSection } from "./phone";
+import { controlSection } from "./control";
 import { whatsappSection } from "./whatsapp";
 import { WHATSAPP_ID } from "../core/whatsapp";
 import { updateRows, updatesListener } from "./updates";
@@ -273,6 +287,8 @@ const PLAN_SETTINGS_TEXT = {
   get showClaudeCompact() { return t("Show in compact island"); },
   get codex() { return t("Shows your Codex plan usage (weekly limit and free resets left) in the island's header. Coucou asks the Codex CLI (codex app-server) when the pill shows; nothing is installed. Codex must be signed in with ChatGPT."); },
   get showCodex() { return t("Show Codex plan in the notch"); },
+  get antigravity() { return t("Shows your Antigravity plan usage (5-hour and weekly limits) in the island's header using `agy --print /usage`."); },
+  get showAntigravity() { return t("Show Antigravity plan in the notch"); },
 };
 
 function planSection(status: HookStatus): HTMLElement {
@@ -358,6 +374,15 @@ function planSection(status: HookStatus): HTMLElement {
         h("label", { text: PLAN_SETTINGS_TEXT.showCodex }),
         toggle(settings.showCodexPlanInNotch, (on) => {
           settings.showCodexPlanInNotch = on;
+          void save();
+        }),
+      ),
+      // Antigravity: asks `agy --print /usage`.
+      h("div", { class: "hint", text: PLAN_SETTINGS_TEXT.antigravity }),
+      h("div", { class: "row" },
+        h("label", { text: PLAN_SETTINGS_TEXT.showAntigravity }),
+        toggle(settings.showAntigravityPlanInNotch, (on) => {
+          settings.showAntigravityPlanInNotch = on;
           void save();
         }),
       ),
@@ -1013,6 +1038,413 @@ function whatsappSections(): HTMLElement[] {
   })];
 }
 
+// ── Music section ─────────────────────────────────────────────────────────────
+
+function musicSection(): HTMLElement {
+  const m = (settings.music = { ...DEFAULT_MUSIC_SETTINGS, ...(settings.music ?? {}) });
+  const stepInput = h("input", {
+    type: "number", min: "1", max: "20", step: "1",
+    value: String(m.scrollVolumeStep),
+    style: "width:72px",
+  }) as HTMLInputElement;
+  stepInput.addEventListener("change", () => {
+    m.scrollVolumeStep = Math.max(1, Math.min(20, Math.round(Number(stepInput.value) || 4)));
+    stepInput.value = String(m.scrollVolumeStep);
+    void save();
+  });
+
+  m.artworkStyle = normalizeArtworkStyle(m.artworkStyle);
+
+  const styleSelect = h("select", {}) as HTMLSelectElement;
+  styleSelect.append(
+    h("option", { value: "aurora", text: t("Wave aurora") }),
+    h("option", { value: "string", text: t("String wave") }),
+    h("option", { value: "spectrum", text: t("Wave spectrum") }),
+    h("option", { value: "static", text: t("Static") }),
+  );
+  const previewStylePill = h("span", { class: "music-preview-pill" });
+  const previewSeekCanvas = h("canvas", { class: "music-preview-seek", width: "190", height: "26" }) as HTMLCanvasElement;
+
+  const previewCard = h(
+    "div",
+    { class: "music-preview-card" },
+    h("div", { class: "music-preview-backdrop" }),
+    h("div", { class: "music-preview-scrim" }),
+    h(
+      "div",
+      { class: "music-preview-body" },
+      h(
+        "div",
+        { class: "music-preview-top" },
+        h(
+          "div",
+          { class: "music-preview-info" },
+          h("div", { class: "music-preview-title", text: "Midnight City" }),
+          h("div", { class: "music-preview-artist", text: "M83" }),
+        ),
+        previewStylePill,
+      ),
+      previewSeekCanvas,
+    ),
+  );
+
+  let previewPhase = 0;
+  let previewLastTs = 0;
+  let previewRaf: number | null = null;
+
+  function renderPreviewFrame(phase: number) {
+    const st = normalizeArtworkStyle(m.artworkStyle);
+    previewStylePill.textContent =
+      st === "static" ? t("Static")
+        : st === "spectrum" ? t("Wave spectrum")
+          : st === "string" ? t("String wave")
+            : t("Wave aurora");
+
+    const ctx = previewSeekCanvas.getContext("2d");
+    if (ctx) {
+      drawSeekbarCanvas(
+        ctx,
+        previewSeekCanvas.width,
+        previewSeekCanvas.height,
+        0.58,
+        st,
+        st !== "static",
+        [],
+        phase,
+        DEFAULT_ACCENTS[0],
+        DEFAULT_ACCENTS[1],
+      );
+    }
+  }
+
+  function startPreviewLoop() {
+    if (previewRaf != null) return;
+    previewLastTs = performance.now();
+    const tick = (now: number) => {
+      if (!previewCard.isConnected || normalizeArtworkStyle(m.artworkStyle) === "static") {
+        previewRaf = null;
+        return;
+      }
+      const dt = Math.min(0.1, Math.max(0, (now - previewLastTs) / 1000));
+      previewLastTs = now;
+      previewPhase = (previewPhase + (dt * 30 * 2 * Math.PI) / 20) % (Math.PI * 200);
+      renderPreviewFrame(previewPhase);
+      previewRaf = requestAnimationFrame(tick);
+    };
+    previewRaf = requestAnimationFrame(tick);
+  }
+
+  styleSelect.value = m.artworkStyle;
+  styleSelect.addEventListener("change", () => {
+    m.artworkStyle = normalizeArtworkStyle(styleSelect.value) as ArtworkStyle;
+    renderPreviewFrame(previewPhase);
+    if (m.artworkStyle !== "static") startPreviewLoop();
+    void save();
+  });
+
+  renderPreviewFrame(0);
+  queueMicrotask(() => {
+    if (m.artworkStyle !== "static") startPreviewLoop();
+  });
+
+  const controlsCol = h(
+    "div",
+    { class: "music-settings-controls" },
+    h("div", { class: "row" },
+      h("label", { text: t("Enable Music pill in the notch") }),
+      toggle(m.enabled, (v) => { m.enabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Universal SMTC (Spotify, Apple Music, VLC, YouTube…)") }),
+      toggle(m.universalSmtc, (v) => { m.universalSmtc = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Scroll wheel over island changes volume") }),
+      toggle(m.scrollVolumeEnabled, (v) => { m.scrollVolumeEnabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Scroll volume step (%)") }),
+      stepInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Artwork & visualizer style") }),
+      styleSelect,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Live synced lyrics") }),
+      toggle(m.liveLyricsEnabled, (v) => { m.liveLyricsEnabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Word-by-word lyrics highlighting") }),
+      toggle(m.wordByWordLyricsEnabled, (v) => { m.wordByWordLyricsEnabled = v; void save(); }),
+    ),
+  );
+
+  const previewCol = h(
+    "div",
+    { class: "music-settings-preview" },
+    h("div", { class: "music-preview-label", text: t("Preview") }),
+    previewCard,
+  );
+
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Music") })),
+    h("div", { class: "music-settings-layout" }, controlsCol, previewCol),
+  );
+}
+
+// ── Clipboard section ─────────────────────────────────────────────────────────
+
+function clipboardSection(): HTMLElement {
+  const c = (settings.clipboard = { ...DEFAULT_CLIPBOARD_SETTINGS, ...(settings.clipboard ?? {}) });
+  const daysInput = h("input", {
+    type: "number", min: "1", max: "365", step: "1",
+    value: String(c.retentionDays),
+    style: "width:72px",
+  }) as HTMLInputElement;
+  daysInput.addEventListener("change", () => {
+    c.retentionDays = Math.max(1, Math.min(365, Math.round(Number(daysInput.value) || 30)));
+    daysInput.value = String(c.retentionDays);
+    void save();
+  });
+
+  const maxInput = h("input", {
+    type: "number", min: "20", max: "1000", step: "10",
+    value: String(c.maxItems),
+    style: "width:72px",
+  }) as HTMLInputElement;
+  maxInput.addEventListener("change", () => {
+    c.maxItems = Math.max(20, Math.min(1000, Math.round(Number(maxInput.value) || 200)));
+    maxInput.value = String(c.maxItems);
+    void save();
+  });
+
+  const statusNote = h("span", { class: "hint" });
+  const clearBtn = h("button", {
+    class: "danger",
+    text: t("Clear unpinned clips"),
+    onclick: async () => {
+      await Bridge.clipboardClear(false);
+      statusNote.textContent = t("History cleared.");
+      window.setTimeout(() => { statusNote.textContent = ""; }, 2200);
+    },
+  });
+
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Clipboard") })),
+    h("div", { class: "row" },
+      h("label", { text: t("Enable Clipboard tab & ClipKeeper") }),
+      toggle(c.enabled, (v) => { c.enabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Paste immediately on Enter") }),
+      toggle(c.pasteOnEnter, (v) => { c.pasteOnEnter = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Retention (days)") }),
+      daysInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Maximum stored entries") }),
+      maxInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Clear unpinned") }),
+      clearBtn,
+      statusNote,
+    ),
+  );
+}
+
+// ── Notifications, Focus & Weather sections ───────────────────────────────────
+
+function notificationsSection(): HTMLElement {
+  const b = (settings.bell = { ...DEFAULT_BELL_SETTINGS, ...(settings.bell ?? {}) });
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Notifications") })),
+    h("div", { class: "row" },
+      h("label", { text: t("Enable Bell hub tab in the notch") }),
+      toggle(b.enabled, (v) => { b.enabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Show Windows toast banners in the notch") }),
+      toggle(b.toastBannersEnabled, (v) => { b.toastBannersEnabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Show Bluetooth connect & battery banner") }),
+      toggle(b.bluetoothBannerEnabled, (v) => { b.bluetoothBannerEnabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Show camera, mic and location activity dots") }),
+      toggle(b.showPrivacyIndicators, (v) => { b.showPrivacyIndicators = v; void save(); }),
+    ),
+  );
+}
+
+function focusSection(): HTMLElement {
+  const f = (settings.focus = { ...DEFAULT_FOCUS_SETTINGS, ...(settings.focus ?? {}) });
+  const numInput = (val: number, min: number, max: number, onChange: (n: number) => void) => {
+    const el = h("input", { type: "number", min: String(min), max: String(max), value: String(val), style: "width:72px" }) as HTMLInputElement;
+    el.addEventListener("change", () => {
+      const n = Math.max(min, Math.min(max, Math.round(Number(el.value) || val)));
+      el.value = String(n);
+      onChange(n);
+      void save();
+    });
+    return el;
+  };
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Coucoudoro Focus") })),
+    h("div", { class: "row" },
+      h("label", { text: t("Work session (minutes)") }),
+      numInput(f.workMinutes, 1, 120, (n) => { f.workMinutes = n; }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Short break (minutes)") }),
+      numInput(f.shortBreakMinutes, 1, 60, (n) => { f.shortBreakMinutes = n; }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Long break (minutes)") }),
+      numInput(f.longBreakMinutes, 1, 60, (n) => { f.longBreakMinutes = n; }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Rounds before long break") }),
+      numInput(f.roundsBeforeLongBreak, 1, 10, (n) => { f.roundsBeforeLongBreak = n; }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Auto-start breaks") }),
+      toggle(f.autoStartBreaks, (v) => { f.autoStartBreaks = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Show countdown badge in compact island") }),
+      toggle(f.showCompactTimer, (v) => { f.showCompactTimer = v; void save(); }),
+    ),
+  );
+}
+
+function weatherSection(): HTMLElement {
+  const w = (settings.weather = { ...DEFAULT_WEATHER_SETTINGS, ...(settings.weather ?? {}) });
+  const cityInput = h("input", {
+    type: "text",
+    value: w.city,
+    placeholder: t("City name (leave empty to auto-locate)"),
+    style: "flex:1 1 auto;min-width:0",
+  }) as HTMLInputElement;
+  cityInput.addEventListener("change", () => {
+    w.city = cityInput.value.trim();
+    void save();
+  });
+  const unitSelect = h("select", {}) as HTMLSelectElement;
+  unitSelect.append(
+    h("option", { value: "c", text: "°C" }),
+    h("option", { value: "f", text: "°F" }),
+  );
+  unitSelect.value = w.unit === "f" ? "f" : "c";
+  unitSelect.addEventListener("change", () => {
+    w.unit = unitSelect.value === "f" ? "f" : "c";
+    void save();
+  });
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Weather") })),
+    h("div", { class: "row" },
+      h("label", { text: t("Show weather in Bell hub") }),
+      toggle(w.enabled, (v) => { w.enabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Auto-locate city when blank") }),
+      toggle(w.autoLocate, (v) => { w.autoLocate = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("City") }),
+      cityInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Temperature unit") }),
+      unitSelect,
+    ),
+  );
+}
+
+function captureSection(): HTMLElement {
+  const c = (settings.capture = { ...DEFAULT_CAPTURE_SETTINGS, ...(settings.capture ?? {}) });
+  const daysInput = h("input", {
+    type: "number", min: "1", max: "365", step: "1",
+    value: String(c.retentionDays),
+    style: "width:72px",
+  }) as HTMLInputElement;
+  daysInput.addEventListener("change", () => {
+    c.retentionDays = Math.max(1, Math.min(365, Math.round(Number(daysInput.value) || 30)));
+    daysInput.value = String(c.retentionDays);
+    void save();
+  });
+
+  const folderInput = h("input", {
+    type: "text",
+    value: c.saveFolder,
+    placeholder: t("Pictures/Coucou Captures (default)"),
+    style: "flex:1 1 auto;min-width:0",
+  }) as HTMLInputElement;
+  folderInput.addEventListener("change", () => {
+    c.saveFolder = folderInput.value.trim();
+    void save();
+  });
+
+  const ffmpegInput = h("input", {
+    type: "text",
+    value: c.ffmpegPath,
+    placeholder: t("ffmpeg (PATH / auto-detected)"),
+    style: "flex:1 1 auto;min-width:0",
+  }) as HTMLInputElement;
+  ffmpegInput.addEventListener("change", () => {
+    c.ffmpegPath = ffmpegInput.value.trim();
+    void save();
+  });
+
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Capture") })),
+    h("div", { class: "row" },
+      h("label", { text: t("Enable Capture tab in the notch") }),
+      toggle(c.enabled, (v) => { c.enabled = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Copy screenshots to clipboard") }),
+      toggle(c.copyToClipboard, (v) => { c.copyToClipboard = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Capture history retention (days)") }),
+      daysInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Save folder") }),
+      folderInput,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Record system audio") }),
+      toggle(c.recordSystemAudio, (v) => { c.recordSystemAudio = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Record microphone") }),
+      toggle(c.recordMic, (v) => { c.recordMic = v; void save(); }),
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("FFmpeg path") }),
+      ffmpegInput,
+    ),
+  );
+}
+
 // ── General section ───────────────────────────────────────────────────────────
 
 /**
@@ -1063,6 +1495,7 @@ function generalSection(): HTMLElement {
     h("option", { value: "time", text: t("The time") }),
     h("option", { value: "datetime", text: t("The date and the time") }),
     h("option", { value: "claude", text: t("Claude usage") }),
+    h("option", { value: "antigravity", text: t("Antigravity usage") }),
     h("option", { value: "music", text: t("What's playing") }),
     h("option", { value: "empty", text: t("Nothing, just the island") }),
     h("option", { value: "hidden", text: t("Hide the island") }),
@@ -1115,6 +1548,17 @@ function generalSection(): HTMLElement {
   volume.addEventListener("blur", () => generalSync?.());
   autoClose.addEventListener("blur", () => generalSync?.());
 
+  const botSelect = h("select", {}) as HTMLSelectElement;
+  botSelect.append(
+    h("option", { value: "mochi", text: "Mochi" }),
+    h("option", { value: "visor", text: t("Visor Bot") }),
+  );
+  botSelect.value = settings.botCharacter ?? "mochi";
+  botSelect.addEventListener("change", () => {
+    settings.botCharacter = botSelect.value === "visor" ? "visor" : "mochi";
+    void save();
+  });
+
   return h(
     "section",
     {},
@@ -1141,6 +1585,25 @@ function generalSection(): HTMLElement {
       toggle(settings.showClock, (v) => { settings.showClock = v; void save(); }),
     ),
     h("div", { class: "hint", text: t("The date and the time in the middle of the island when it is compact.") }),
+    h("div", { class: "row" },
+      h("label", { text: t("Show system stats in Home") }),
+      toggle(settings.showSystemStatsInHome, (v) => { settings.showSystemStatsInHome = v; void save(); }),
+    ),
+    h("div", { class: "hint", text: t("CPU, memory, network speed, disk, battery and uptime at the bottom of the Home view while open.") }),
+    h("div", { class: "row" },
+      h("label", { text: t("Machine vitals") }),
+      toggle(settings.showMachineVitals, (v) => { settings.showMachineVitals = v; void save(); }),
+    ),
+    h("div", { class: "hint", text: t("Mochi reacts when CPU, memory or battery are under pressure, or after long work streaks.") }),
+    h("div", { class: "row" },
+      h("label", { text: t("Bot character") }),
+      botSelect,
+    ),
+    h("div", { class: "row" },
+      h("label", { text: t("Terminal theme (ASCII Mochi)") }),
+      toggle(settings.terminalTheme, (v) => { settings.terminalTheme = v; void save(); }),
+    ),
+    h("div", { class: "hint", text: t("Draws Mochi as monochrome ASCII characters with scanlines and square terminal edges.") }),
     h("div", { class: "row" },
       h("label", { text: t("Closed island shows") }),
       closed,
@@ -1550,11 +2013,24 @@ async function render() {
   const sections: Partial<Record<PageId, () => HTMLElement[]>> = {
     general: () => [generalSection()],
     pills: () => [activePillsSection(connected)],
-    agents: () => [claudeSection(status), agentsSection(agents), planSection(status)],
-    chat: () => [subscriptionsSection(), apiSection(hasKey, claudeRelay), chatProvidersSection(chatKeys, keyChanged), localSection(customKey)],
+    agents: () => [terminalCliSection(settings, save), claudeSection(status), agentsSection(agents), planSection(status)],
+    chat: () => [
+      chatModelSection(() => settings, (next) => { Object.assign(settings, next); save(); }),
+      subscriptionsSection(),
+      apiSection(hasKey, claudeRelay),
+      chatProvidersSection(chatKeys, keyChanged),
+      localSection(customKey),
+    ],
+    music: () => [musicSection()],
+    clipboard: () => [clipboardSection()],
+    notifications: () => [notificationsSection()],
+    focus: () => [focusSection()],
+    weather: () => [weatherSection()],
+    capture: () => [captureSection()],
     integrations: () => [integrationsSection(present), ...whatsappSections()],
     phone: () => [phoneSection(settings.phoneLink ?? false, toggle, settings)],
     shortcuts: () => [shortcutsSection(shortcutReport)],
+    control: () => controlSection(settings, save),
   };
   root.append(...(sections[notchPage]?.() ?? []));
   if (notchPage === "general") {
@@ -1563,6 +2039,141 @@ async function render() {
       text: t("No telemetry. Network requests only go to the services you configure yourself."),
     }));
   }
+}
+
+const chatModelCache = new Map<string, ModelInfo[]>();
+
+function chatModelSection(getSettings: () => Settings, apply: (next: Settings) => void): HTMLElement {
+  let providerId = (getSettings().chatProvider ?? "anthropic") as ProviderId;
+  let query = "";
+  let loading = false;
+  let loadError = "";
+
+  const providerSel = h("select", { style: "min-width:150px" }) as HTMLSelectElement;
+  for (const p of PROVIDERS) {
+    providerSel.append(h("option", { value: p.id, text: p.name }));
+  }
+  providerSel.value = providerId;
+
+  const searchInput = h("input", {
+    type: "search",
+    placeholder: t("Search models…"),
+    style: "flex:1;min-width:180px",
+  }) as HTMLInputElement;
+
+  const refreshBtn = h("button", { text: t("Refresh") }) as HTMLButtonElement;
+  const activeBar = h("div", { class: "hint" });
+  const listBox = h("div", {
+    style: "max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;border:1px solid var(--hairline);border-radius:10px;padding:6px;background:rgba(255,255,255,.02)",
+  });
+
+  function renderActiveBar() {
+    const s = getSettings();
+    const current = activeModel(s);
+    const p = providerDef(s.chatProvider ?? "anthropic");
+    const mm = isModelMultimodal(p.id, current);
+    clear(activeBar);
+    activeBar.textContent = mm
+      ? `${p.name}: ${current} · ${t("Multimodal (vision + desktop control)")}`
+      : `${p.name}: ${current} · ${t("Limited · Text-only (no screenshot capture)")}`;
+  }
+
+  function renderList() {
+    clear(listBox);
+    renderActiveBar();
+    if (loading) {
+      listBox.append(h("div", { class: "hint", style: "padding:8px;text-align:center", text: t("Loading models…") }));
+      return;
+    }
+    if (loadError) {
+      listBox.append(h("div", { class: "hint", style: "padding:8px", text: loadError }));
+      return;
+    }
+    const models = chatModelCache.get(providerId) ?? [];
+    const q = query.trim().toLowerCase();
+    const filtered = q
+      ? models.filter((m) => m.label.toLowerCase().includes(q) || m.id.toLowerCase().includes(q))
+      : models;
+
+    if (filtered.length === 0) {
+      listBox.append(h("div", {
+        class: "hint",
+        style: "padding:8px;text-align:center",
+        text: q ? t("No models match \"{0}\"", { 0: query.trim() }) : t("No models available — check your API key or server below."),
+      }));
+      return;
+    }
+
+    const current = activeModel({ ...getSettings(), chatProvider: providerId });
+    for (const m of filtered) {
+      const selected = m.id === current;
+      const mm = m.multimodal ?? isModelMultimodal(providerId, m.id);
+      const rowBtn = h("button", {
+        type: "button",
+        class: selected ? "primary" : "",
+        style: "display:flex;flex-shrink:0;min-height:28px;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:left;padding:6px 10px;border-radius:8px",
+      });
+      rowBtn.append(
+        h("span", { style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap", text: m.label }),
+        h("span", {
+          style: "font-size:11px;opacity:.78;flex-shrink:0",
+          text: mm ? t("Multimodal") : t("Text-only"),
+        }),
+      );
+      rowBtn.addEventListener("click", () => {
+        apply(withModel(getSettings(), providerId, m.id));
+        renderList();
+      });
+      listBox.append(rowBtn);
+    }
+  }
+
+  async function loadModels(force: boolean) {
+    if (!force && chatModelCache.has(providerId)) {
+      loadError = "";
+      renderList();
+      return;
+    }
+    loading = true;
+    loadError = "";
+    renderList();
+    try {
+      const models = await Bridge.chatModels(providerId);
+      rememberModelCapabilities(providerId, models);
+      chatModelCache.set(providerId, models);
+    } catch (err) {
+      loadError = String(err);
+    } finally {
+      loading = false;
+      renderList();
+    }
+  }
+
+  providerSel.addEventListener("change", () => {
+    providerId = providerSel.value as ProviderId;
+    apply({ ...getSettings(), chatProvider: providerId });
+    void loadModels(false);
+  });
+
+  searchInput.addEventListener("input", () => {
+    query = searchInput.value;
+    renderList();
+  });
+
+  refreshBtn.addEventListener("click", () => {
+    void loadModels(true);
+  });
+
+  void loadModels(false);
+
+  return h("section", {},
+    h("h2", { text: t("Chat model") }),
+    h("div", { class: "hint", text: t("Pick a provider and search models. Used by Notch Chat (and by Voice / Computer & MCP unless overridden).") }),
+    modelRolesBanner(getSettings()),
+    h("div", { class: "row" }, providerSel, searchInput, refreshBtn),
+    activeBar,
+    listBox,
+  );
 }
 
 void main();

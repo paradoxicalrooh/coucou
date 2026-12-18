@@ -2,10 +2,126 @@
 // going through the same steps — preview the exact diff, click to confirm, and
 // only then does agents.rs back the file up and write it.
 
-import { Bridge, type AgentHookStatus, type AgyApprovalsStatus } from "../core/bridge";
+import { Bridge, type AgentHookStatus, type AgentProfile, type AgyApprovalsStatus } from "../core/bridge";
+import type { Settings } from "../core/state";
 import { clear, h } from "../views/dom";
 import { renderDiff, statusDot } from "./parts";
-import { t } from "../i18n/i18n";
+import { N_, t } from "../i18n/i18n";
+
+const TERMINAL_FALLBACK: { id: string; name: string }[] = [
+  { id: "claude", name: "Claude Code" },
+  { id: "antigravity", name: "Antigravity" },
+  { id: "codex", name: "Codex" },
+  { id: "gemini", name: "Gemini CLI" },
+  { id: "cursor", name: "Cursor" },
+  { id: "copilot", name: "Copilot CLI" },
+  { id: "opencode", name: "OpenCode" },
+  { id: "custom", name: N_("Custom CLI") },
+];
+
+/** Settings → Agents → Default terminal CLI: chooses which agent `notch > terminal` spawns. */
+export function terminalCliSection(settings: Settings, save: () => Promise<void>): HTMLElement {
+  const select = h("select", {}) as HTMLSelectElement;
+  const statusEl = h("span", { class: "hint" });
+  const dotEl = statusDot(false);
+  const customWrap = h("div", { style: "display:flex;flex-direction:column;gap:8px" });
+
+  const cmdInput = h("input", {
+    type: "text",
+    value: settings.customTerminalCommand || "",
+    placeholder: "agy",
+    spellcheck: "false",
+    autocomplete: "off",
+    style: "flex:1 1 auto;min-width:0",
+  }) as HTMLInputElement;
+  const argsInput = h("input", {
+    type: "text",
+    value: settings.customTerminalArgs || "",
+    placeholder: "--model …",
+    spellcheck: "false",
+    autocomplete: "off",
+    style: "flex:1 1 auto;min-width:0",
+  }) as HTMLInputElement;
+
+  let profiles: AgentProfile[] = [];
+
+  function syncUi() {
+    const picked = settings.defaultTerminalAgent || "claude";
+    select.value = picked;
+    customWrap.style.display = picked === "custom" ? "flex" : "none";
+    const match = profiles.find((p) => p.id === picked);
+    if (match) {
+      dotEl.style.display = "";
+      dotEl.style.background = match.isInstalled ? "#22c55e" : "#f4505e";
+      statusEl.textContent = match.isInstalled
+        ? t("Installed ({path})", { path: match.resolvedPath ?? match.command })
+        : t("Not found on PATH");
+    } else {
+      dotEl.style.display = "none";
+      statusEl.textContent = "";
+    }
+  }
+
+  function fillOptions() {
+    clear(select);
+    const items = profiles.length > 0
+      ? profiles.map((p) => ({
+          id: p.id,
+          label: p.id === "custom"
+            ? t("Custom CLI")
+            : `${p.name} (${p.command})${p.isInstalled ? "" : ` — ${t("not found")}`}`,
+        }))
+      : TERMINAL_FALLBACK.map((p) => ({
+          id: p.id,
+          label: p.id === "custom" ? t("Custom CLI") : p.name,
+        }));
+    for (const item of items) select.append(h("option", { value: item.id, text: item.label }));
+    syncUi();
+  }
+
+  select.addEventListener("change", () => {
+    settings.defaultTerminalAgent = select.value;
+    syncUi();
+    void save();
+  });
+
+  const commitCustom = async () => {
+    settings.customTerminalCommand = cmdInput.value.trim();
+    settings.customTerminalArgs = argsInput.value.trim();
+    await save();
+    const fresh = await Bridge.listAgentProfiles();
+    if (fresh) {
+      profiles = fresh;
+      fillOptions();
+    }
+  };
+  cmdInput.addEventListener("change", () => void commitCustom());
+  argsInput.addEventListener("change", () => void commitCustom());
+
+  customWrap.append(
+    h("div", { class: "row" }, h("label", { text: t("Custom command") }), cmdInput),
+    h("div", { class: "row" }, h("label", { text: t("Arguments (optional)") }), argsInput),
+  );
+
+  fillOptions();
+  void Bridge.listAgentProfiles().then((list) => {
+    if (!list) return;
+    profiles = list;
+    fillOptions();
+  });
+
+  return h(
+    "section",
+    {},
+    h("h2", {}, h("span", { text: t("Default terminal CLI") })),
+    h("div", {
+      class: "hint",
+      text: t("Which coding agent opens when you launch a session from the Terminal tab in the notch."),
+    }),
+    h("div", { class: "row" }, h("label", { text: t("Terminal CLI") }), select, dotEl, statusEl),
+    customWrap,
+  );
+}
 
 /** In the current language (src/i18n); the settings window redraws on a change. */
 const TEXT = {

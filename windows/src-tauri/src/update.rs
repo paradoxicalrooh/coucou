@@ -451,10 +451,17 @@ fn set_phase(app: &AppHandle, phase: Phase) {
 
 // ── Schedule loop ─────────────────────────────────────────────────────────────
 
+/// Upstream auto-updates from `Louis-CFM/coucou` are disabled in this custom fork
+/// so official releases (e.g. v0.7.0) never overwrite local modifications.
+const FORK_UPDATES_BLOCKED: bool = true;
+
 /// At launch: a first look 30 s in, then every hour (GitHub only every 6 h).
 /// The task sleeps in between: nothing runs while nothing is due.
 pub fn start(app: AppHandle) {
     remove_old_downloads();
+    if FORK_UPDATES_BLOCKED {
+        return;
+    }
     tauri::async_runtime::spawn(async move {
         tokio::time::sleep(FIRST_TICK).await;
         let mut launch = true;
@@ -467,6 +474,9 @@ pub fn start(app: AppHandle) {
 }
 
 async fn tick(app: &AppHandle, launch: bool) {
+    if FORK_UPDATES_BLOCKED {
+        return;
+    }
     // Paused means paused: no call out, no card.
     if crate::integrations::PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
@@ -537,6 +547,15 @@ async fn fetch_latest() -> Result<Option<Release>, String> {
 /// One look at GitHub. `manual`: "Check now" in Settings, which opens the card
 /// when a new version is out.
 pub async fn check(app: &AppHandle, manual: bool) {
+    let _ = manual;
+    if FORK_UPDATES_BLOCKED {
+        let mut s = state();
+        s.latest = None;
+        s.check = CheckState::UpToDate;
+        drop(s);
+        changed(app);
+        return;
+    }
     {
         let mut s = state();
         if s.busy() || s.check == CheckState::Checking {

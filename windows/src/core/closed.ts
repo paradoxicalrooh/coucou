@@ -7,11 +7,11 @@
 // "hidden" keeps the old behaviour: nothing shows, the top edge wakes it.
 // No DOM here: the island draws what this returns.
 
-import { dominantPct, planColor, type PlanUsage } from "./plan";
+import { antigravityPlanColor, dominantPct, planColor, type PlanUsage } from "./plan";
 
-export type ClosedIsland = "mochi" | "time" | "datetime" | "claude" | "music" | "empty" | "hidden";
+export type ClosedIsland = "mochi" | "time" | "datetime" | "claude" | "antigravity" | "music" | "empty" | "hidden";
 
-export const CLOSED_ISLANDS: readonly ClosedIsland[] = ["mochi", "time", "datetime", "claude", "music", "empty", "hidden"];
+export const CLOSED_ISLANDS: readonly ClosedIsland[] = ["mochi", "time", "datetime", "claude", "antigravity", "music", "empty", "hidden"];
 
 /** A value this build doesn't know (written by a newer one) reads as the default. */
 export function closedIsland(value: unknown): ClosedIsland {
@@ -42,6 +42,7 @@ export interface ClosedInputs {
   /** The interface's language, for the date and the time. */
   locale?: string;
   planUsage: PlanUsage | null;
+  antigravityUsage?: PlanUsage | null;
   /** The song playing, if one plays on a declared music pill. */
   music: { title: string; artist: string } | null;
 }
@@ -73,6 +74,11 @@ export function closedContent(style: ClosedIsland, input: ClosedInputs): ClosedC
       const pct = dominantPct(input.planUsage, input.now.getTime());
       if (pct == null) return plain(time(input.now, input.locale));
       return { text: `Claude ${Math.round(pct)}%`, dot: planColor(pct), note: false };
+    }
+    case "antigravity": {
+      const pct = dominantPct(input.antigravityUsage, input.now.getTime());
+      if (pct == null) return plain(time(input.now, input.locale));
+      return { text: `Agy ${Math.round(pct)}%`, dot: antigravityPlanColor(pct), note: false };
     }
     case "music": {
       const m = input.music;

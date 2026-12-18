@@ -75,6 +75,63 @@ export function visibleProviders(settings: Settings, subscribed: ReadonlySet<str
   });
 }
 
+const KNOWN_MULTIMODAL = new Map<string, boolean>();
+
+export function rememberModelCapabilities(providerId: string, models: { id: string; multimodal?: boolean }[]): void {
+  for (const m of models) {
+    if (typeof m.multimodal === "boolean" && m.id) {
+      KNOWN_MULTIMODAL.set(`${providerId}:${m.id}`, m.multimodal);
+    }
+  }
+}
+
+export function isModelMultimodal(providerId: string, modelId: string): boolean {
+  const known = KNOWN_MULTIMODAL.get(`${providerId}:${modelId}`);
+  if (typeof known === "boolean") return known;
+  return isMultimodalModel(providerId, modelId);
+}
+
+/** Mirrors Rust `openai_compat::is_multimodal_model`: detects vision-capable models. */
+export function isMultimodalModel(providerId: string, modelId: string): boolean {
+  const m = modelId.trim().toLowerCase();
+  if (!m) {
+    return providerId === "anthropic" || providerId === "google" || providerId === "openai";
+  }
+  if (
+    m.includes("vision") ||
+    m.includes("-vl") ||
+    m.includes("vl-") ||
+    m.includes("/vl") ||
+    m.includes("omni") ||
+    m.includes("multimodal") ||
+    m.includes("-mm")
+  ) {
+    return true;
+  }
+  if (providerId === "anthropic") return !m.startsWith("claude-2") && !m.startsWith("claude-instant");
+  if (providerId === "google") return m.includes("gemini");
+  if (providerId === "openai") {
+    return (
+      m.includes("gpt-4o") ||
+      m.includes("gpt-4.1") ||
+      m.includes("gpt-4.5") ||
+      m.includes("gpt-5") ||
+      m.startsWith("o1") ||
+      m.startsWith("o3") ||
+      m.startsWith("o4") ||
+      m.includes("computer-use")
+    );
+  }
+  return [
+    "gpt-4o", "gpt-4.1", "gpt-4.5", "gpt-5", "claude-3", "claude-4", "claude-sonnet-4",
+    "claude-opus-4", "claude-opus-5", "gemini-", "gemini2", "gemini3",
+    "gemma-3", "gemma3", "gemma-4", "gemma4", "llama-4", "llama-3.2-11b",
+    "llama-3.2-90b", "qwen2-vl", "qwen2.5-vl", "qwen3-vl", "qwen3.5", "llava",
+    "pixtral", "minicpm-v", "internvl", "molmo", "phi-3.5-vision", "phi-4-multimodal",
+    "mistral-small-3",
+  ].some((tok) => m.includes(tok));
+}
+
 /** The model to keep once the list arrives: the saved one if offered, else a sensible one. */
 export function pickModel(provider: ProviderDef, offered: string[], current: string): string | null {
   if (offered.length === 0) return null;

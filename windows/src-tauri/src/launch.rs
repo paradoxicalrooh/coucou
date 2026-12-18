@@ -22,9 +22,59 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::Duration;
 
-use crate::{flow, herdr, platform, session_window};
+use crate::{flow, herdr, platform, session_window, terminal};
+
+/// Which CLI `notch > terminal` spawns when `Origin::Island` launches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentLaunch {
+    pub name: String,
+    pub command: String,
+    pub extra_args: Vec<String>,
+    pub prompt_flag: Option<String>,
+}
+
+impl AgentLaunch {
+    pub fn claude() -> Self {
+        Self {
+            name: "Claude Code".into(),
+            command: "claude".into(),
+            extra_args: Vec::new(),
+            prompt_flag: None,
+        }
+    }
+
+    pub fn from_profile(p: &terminal::agents::AgentProfile) -> Self {
+        let cmd = p.command.trim();
+        if cmd.is_empty() {
+            return Self::claude();
+        }
+        Self {
+            name: p.name.clone(),
+            command: cmd.to_string(),
+            extra_args: p.extra_args.clone(),
+            prompt_flag: p.prompt_flag.clone(),
+        }
+    }
+}
+
+static ACTIVE_LAUNCH: Mutex<Option<AgentLaunch>> = Mutex::new(None);
+
+/// Updates the active CLI profile used by `launch_session` (`Origin::Island`).
+pub fn sync_settings(settings: &crate::settings::Settings) {
+    let profile = terminal::agents::active_profile(settings);
+    let mut guard = ACTIVE_LAUNCH.lock().unwrap();
+    *guard = Some(AgentLaunch::from_profile(&profile));
+}
+
+fn active_for(origin: Origin) -> AgentLaunch {
+    match origin {
+        Origin::Phone => AgentLaunch::claude(),
+        Origin::Island => ACTIVE_LAUNCH.lock().unwrap().clone().unwrap_or_else(AgentLaunch::claude),
+    }
+}
 
 /// What to start: a program, its arguments, extra environment, its folder.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,13 +142,33 @@ pub fn sh_quote(s: &str) -> String {
     }
 }
 
-/// What the terminal runs: the user's login shell (so `claude` is found as in
-/// any terminal), Claude Code with the prompt from COUCOU_PROMPT, then the
-/// shell again in the project once Claude Code quits.
+/// What the terminal runs: the user's login shell (so the CLI is found as in
+/// any terminal), the agent CLI with the prompt from COUCOU_PROMPT, then the
+/// shell again in the project once it quits.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn shell_command(shell: &str, has_prompt: bool, origin: Origin) -> Vec<String> {
-    let (claude, flags) = (origin.shell_claude(), origin.claude_flags());
-    let run = if has_prompt { format!(r#"{claude}{flags} "$COUCOU_PROMPT""#) } else { format!("{claude}{flags}") };
+    shell_command_for(&AgentLaunch::claude(), shell, has_prompt, origin)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn shell_command_for(spec: &AgentLaunch, shell: &str, has_prompt: bool, origin: Origin) -> Vec<String> {
+    let cmd_word = if origin == Origin::Phone || spec.command == "claude" {
+        origin.shell_claude().to_string()
+    } else {
+        sh_quote(&spec.command)
+    };
+    let flags = if origin == Origin::Phone { origin.claude_flags() } else { "" };
+    let mut parts = vec![format!("{cmd_word}{flags}")];
+    for arg in &spec.extra_args {
+        parts.push(sh_quote(arg));
+    }
+    if has_prompt {
+        if let Some(flag) = spec.prompt_flag.as_deref() {
+            parts.push(sh_quote(flag));
+        }
+        parts.push(r#""$COUCOU_PROMPT""#.to_string());
+    }
+    let run = parts.join(" ");
     vec![shell.to_string(), "-lic".to_string(), format!("{run}; exec {} -l", sh_quote(shell))]
 }
 
@@ -149,8 +219,13 @@ pub fn linux_terminal_args(terminal: &str, dir: &str, command: &[String]) -> Vec
 /// The whole launch on Linux, `terminal` being the one found.
 #[cfg_attr(windows, allow(dead_code))]
 pub fn linux_spawn(terminal: &str, shell: &str, folder: &str, prompt: &str, origin: Origin) -> Spawn {
+    linux_spawn_for(&active_for(origin), terminal, shell, folder, prompt, origin)
+}
+
+#[cfg_attr(windows, allow(dead_code))]
+pub fn linux_spawn_for(spec: &AgentLaunch, terminal: &str, shell: &str, folder: &str, prompt: &str, origin: Origin) -> Spawn {
     let prompt = clean_prompt(prompt);
-    let command = shell_command(shell, !prompt.is_empty(), origin);
+    let command = shell_command_for(spec, shell, !prompt.is_empty(), origin);
     let env = if prompt.is_empty() { Vec::new() } else { vec![("COUCOU_PROMPT".to_string(), prompt)] };
     Spawn { program: terminal.to_string(), args: linux_terminal_args(terminal, folder, &command), env, dir: folder.to_string() }
 }
@@ -172,21 +247,47 @@ pub fn windows_prompt(prompt: &str) -> String {
     clean_prompt(prompt).replace('"', "'")
 }
 
-/// What PowerShell runs. With a prompt: read the file into COUCOU_PROMPT,
-/// delete it, start Claude Code with it. `Get-Command -CommandType
-/// Application` takes claude.exe or claude.cmd, never npm's claude.ps1, which
-/// the default execution policy refuses to run. No double quote and nothing
-/// but the file's path, which is ours, is spelled out.
 #[cfg_attr(not(windows), allow(dead_code))]
+fn ps_arg(arg: &str) -> String {
+    if !arg.is_empty() && arg.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:".contains(c)) {
+        arg.to_string()
+    } else {
+        ps_quote(arg)
+    }
+}
+
+/// What PowerShell runs. With a prompt: read the file into COUCOU_PROMPT,
+/// delete it, start the agent CLI with it. `Get-Command -CommandType
+/// Application` takes `.exe` or `.cmd`, never npm's `.ps1`, which the default
+/// execution policy refuses to run. No double quote and nothing but the file's
+/// path, which is ours, is spelled out.
+#[allow(dead_code)]
 pub fn powershell_script(prompt_file: Option<&str>, origin: Origin) -> String {
-    let claude = format!("& (Get-Command claude -CommandType Application -TotalCount 1){}", origin.claude_flags());
+    powershell_script_for(&AgentLaunch::claude(), prompt_file, origin)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn powershell_script_for(spec: &AgentLaunch, prompt_file: Option<&str>, origin: Origin) -> String {
+    let invoke_base = if spec.command == "claude" || origin == Origin::Phone {
+        format!("& (Get-Command claude -CommandType Application -TotalCount 1){}", origin.claude_flags())
+    } else if spec.command.contains(['/', '\\']) {
+        format!("& {}", ps_quote(&spec.command))
+    } else {
+        format!("& (Get-Command {} -CommandType Application -TotalCount 1)", ps_arg(&spec.command))
+    };
+    let mut cmd_parts = vec![invoke_base];
+    for arg in &spec.extra_args {
+        cmd_parts.push(ps_arg(arg));
+    }
+    let cmd = cmd_parts.join(" ");
     match prompt_file {
-        None => claude,
+        None => cmd,
         Some(file) => {
             let f = ps_quote(file);
+            let flag = spec.prompt_flag.as_deref().map(|fl| format!(" {}", ps_arg(fl))).unwrap_or_default();
             format!(
                 "$env:COUCOU_PROMPT = Get-Content -LiteralPath {f} -Raw -Encoding UTF8; \
-                 Remove-Item -LiteralPath {f}; {claude} $env:COUCOU_PROMPT"
+                 Remove-Item -LiteralPath {f}; {cmd}{flag} $env:COUCOU_PROMPT"
             )
         }
     }
@@ -204,7 +305,19 @@ pub fn wt_escape(s: &str) -> String {
 /// one). `shell` is pwsh.exe or powershell.exe.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn windows_spawn(wt: Option<&str>, shell: &str, folder: &str, prompt_file: Option<&str>, origin: Origin) -> Spawn {
-    let script = powershell_script(prompt_file, origin);
+    windows_spawn_for(&active_for(origin), wt, shell, folder, prompt_file, origin)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn windows_spawn_for(
+    spec: &AgentLaunch,
+    wt: Option<&str>,
+    shell: &str,
+    folder: &str,
+    prompt_file: Option<&str>,
+    origin: Origin,
+) -> Spawn {
+    let script = powershell_script_for(spec, prompt_file, origin);
     match wt {
         Some(wt) => Spawn {
             program: wt.to_string(),
@@ -607,5 +720,32 @@ mod tests {
             drop_text(&s(&[r"C:\Users\me\My Shots\a.png", r"D:\x.txt"]), true),
             r#""C:\Users\me\My Shots\a.png" D:\x.txt "#
         );
+    }
+
+    #[test]
+    fn non_claude_agents_build_safe_windows_and_linux_commands() {
+        let agy = AgentLaunch {
+            name: "Antigravity".into(),
+            command: "agy".into(),
+            extra_args: Vec::new(),
+            prompt_flag: None,
+        };
+        let ps = powershell_script_for(&agy, Some(r"C:\Temp\p.txt"), Origin::Island);
+        assert!(!ps.contains('"'));
+        assert!(ps.ends_with("& (Get-Command agy -CommandType Application -TotalCount 1) $env:COUCOU_PROMPT"));
+        // Even with Origin::Phone, non-claude is never invoked: Phone always forces Claude.
+        let phone_ps = powershell_script_for(&agy, None, Origin::Phone);
+        assert!(phone_ps.contains("Get-Command claude") && phone_ps.contains("--permission-mode default"));
+
+        let gemini = AgentLaunch {
+            name: "Gemini CLI".into(),
+            command: "gemini".into(),
+            extra_args: vec!["--sandbox".into()],
+            prompt_flag: Some("-i".into()),
+        };
+        let gemini_ps = powershell_script_for(&gemini, Some(r"C:\Temp\p.txt"), Origin::Island);
+        assert!(gemini_ps.ends_with("& (Get-Command gemini -CommandType Application -TotalCount 1) --sandbox -i $env:COUCOU_PROMPT"));
+        let gemini_sh = shell_command_for(&gemini, "/bin/zsh", true, Origin::Island);
+        assert_eq!(gemini_sh[2], r#"gemini --sandbox -i "$COUCOU_PROMPT"; exec /bin/zsh -l"#);
     }
 }
