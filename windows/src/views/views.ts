@@ -19,7 +19,8 @@ import {
 } from "./usage";
 import { buildDiffCard } from "./diff";
 import { lastTextStep } from "../core/diff";
-import { Bridge } from "../core/bridge";
+import { Bridge, onEvent } from "../core/bridge";
+import { FlowBridge, type VoiceSessionSnapshot } from "../core/flow";
 import { buildRecap } from "./recap";
 import { buildWardrobe } from "./wardrobe";
 import { buildUpdate } from "./update";
@@ -170,6 +171,114 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const micLed = h("span", { class: "priv-dot mic" });
   const locLed = h("span", { class: "priv-dot loc" });
   const privacyDots = h("div", { class: "privacy-dots" }, camLed, micLed, locLed);
+
+  // Single smart voice control button: Green ● (active/listening) / Amber ● (muted) / Red ■ (paused/stopped)
+  let voiceSnap: VoiceSessionSnapshot = {
+    state: "stopped",
+    active: false,
+    paused: false,
+    muted: false,
+    transport: "standard",
+    pcArmed: false,
+  };
+  let voiceMenuEl: HTMLElement | null = null;
+  const voiceGlyph = h("span", { class: "glyph" });
+  const voiceBtn = h("button", {
+    class: "voice-smart-btn stopped",
+    title: tl("Stopped · Click to start · Right-click for menu"),
+    onclick: (e) => {
+      e.stopPropagation();
+      closeVoiceMenu();
+      void FlowBridge.voiceSmartToggle();
+    },
+    oncontextmenu: (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (voiceMenuEl) {
+        closeVoiceMenu();
+        return;
+      }
+      openVoiceMenu();
+    },
+  }, voiceGlyph);
+
+  function closeVoiceMenu() {
+    if (voiceMenuEl) {
+      voiceMenuEl.remove();
+      voiceMenuEl = null;
+      actions.holdOpen(false);
+    }
+  }
+
+  function openVoiceMenu() {
+    closeVoiceMenu();
+    actions.holdOpen(true);
+    const r = voiceBtn.getBoundingClientRect();
+    const item = (label: string, fn: () => void, danger = false) =>
+      h("button", {
+        class: danger ? "danger" : "",
+        text: label,
+        onclick: (ev) => {
+          ev.stopPropagation();
+          closeVoiceMenu();
+          fn();
+        },
+      });
+    const menu = h("div", {
+      class: "voice-header-menu",
+      style: `top:${Math.round(r.bottom + 6)}px;right:${Math.max(8, Math.round(window.innerWidth - r.right - 24))}px;`,
+    });
+    if (!voiceSnap.active) {
+      menu.append(item(t("Start voice"), () => void FlowBridge.voiceSmartToggle()));
+    } else {
+      menu.append(item(
+        voiceSnap.paused ? t("Resume") : t("Pause"),
+        () => void (voiceSnap.paused ? FlowBridge.voiceSessionResume() : FlowBridge.voiceSessionPause()),
+      ));
+      menu.append(item(
+        voiceSnap.muted ? t("Unmute mic") : t("Mute mic"),
+        () => void FlowBridge.voiceToggleMute(),
+      ));
+      menu.append(item(t("End session"), () => void FlowBridge.voiceSessionStop(), true));
+    }
+    menu.append(item(
+      voiceSnap.pcArmed ? t("PC control: ON") : t("PC control: OFF"),
+      () => void FlowBridge.pillAction("voiceTogglePc"),
+    ));
+    menu.append(item(t("Voice & Live settings…"), () => void FlowBridge.pillAction("voiceSettings")));
+    const dismiss = (ev: MouseEvent) => {
+      if (!menu.contains(ev.target as Node) && ev.target !== voiceBtn) {
+        closeVoiceMenu();
+        document.removeEventListener("mousedown", dismiss, true);
+      }
+    };
+    document.addEventListener("mousedown", dismiss, true);
+    voiceMenuEl = menu;
+    document.body.append(menu);
+  }
+
+  function applyVoiceSnap(snap: VoiceSessionSnapshot) {
+    voiceSnap = snap;
+    const mode = snap.state === "listening" || snap.state === "speaking"
+      ? "listening"
+      : snap.state === "muted"
+        ? "muted"
+        : snap.state === "paused"
+          ? "paused"
+          : "stopped";
+    voiceBtn.className = `voice-smart-btn ${mode}`;
+    voiceBtn.title = mode === "listening"
+      ? t("Listening · Click to pause · Right-click for menu")
+      : mode === "muted"
+        ? t("Mic muted · Click to unmute · Right-click for menu")
+        : mode === "paused"
+          ? t("Paused · Click to resume · Right-click for menu")
+          : t("Stopped · Click to start · Right-click for menu");
+  }
+
+  void FlowBridge.voiceSessionState().then((s) => { if (s) applyVoiceSnap(s); }).catch(() => {});
+  void onEvent<VoiceSessionSnapshot>("voice-session-state", applyVoiceSnap);
+
   let codexShown = false;
   let agyShown = false;
 
@@ -182,7 +291,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
     "div",
     { id: "header" },
     h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch, tabMusic, tabClipboard, tabBell, tabCapture),
-    h("div", { class: "header-actions" }, privacyDots, planPills, gearBtn, soundBtn, closeBtn),
+    h("div", { class: "header-actions" }, voiceBtn, privacyDots, planPills, gearBtn, soundBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
 

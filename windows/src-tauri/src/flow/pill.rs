@@ -232,6 +232,11 @@ pub fn edge_name(edge: Edge) -> &'static str {
     }
 }
 
+/// Re-evaluates bottom Flow pill visibility (e.g. when Desktop Mochi lands or returns).
+pub fn refresh_visibility(app: &AppHandle) {
+    update(app, |_| {});
+}
+
 /// Changes what the pill shows, and shows or hides it.
 pub fn update(app: &AppHandle, change: impl FnOnce(&mut PillState)) {
     let Some(pill) = get(app) else { return };
@@ -242,7 +247,17 @@ pub fn update(app: &AppHandle, change: impl FnOnce(&mut PillState)) {
         (s.clone(), s.edge != edge_before)
     };
     let _ = app.emit_to(LABEL, "pill-state", &state);
-    let visible = (state.enabled && !state.hide_idle) || state.note_started_at.is_some() || state.announcement.is_some() || state.voice.is_some() || state.phase != "idle";
+    // When Desktop Mochi is out on the desktop, he hosts Voice / Live himself so the
+    // bottom pill hides to avoid duplicate widgets (still shown for dictation/notes).
+    if crate::desktop::is_on_desktop(app) {
+        let _ = app.emit_to(crate::desktop::LABEL, "pill-state", &state);
+    }
+    let mochi_hosts_voice = crate::desktop::is_on_desktop(app);
+    let visible = (state.enabled && !state.hide_idle)
+        || state.note_started_at.is_some()
+        || state.announcement.is_some()
+        || (state.voice.is_some() && !mochi_hosts_voice)
+        || state.phase != "idle";
     let was = pill.shown.swap(visible, Ordering::Relaxed);
     if visible && (!was || edge_changed) {
         place(app, &pill, &state.edge, state.phase == "listening");

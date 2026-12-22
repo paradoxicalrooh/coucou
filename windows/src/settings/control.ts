@@ -7,34 +7,30 @@ import { Bridge } from "../core/bridge";
 import { FlowBridge } from "../core/flow";
 import type { Settings } from "../core/state";
 import { PROVIDERS } from "../core/providers";
-import { button, card, divider, label, modelRolesBanner, row, searchableModelField, segmented, select, toggle } from "../hub/ui";
+import { activeRoleBadge, button, card, divider, label, row, searchableModelField, segmented, select, toggle } from "../hub/ui";
 
 export function controlSection(settings: Settings, save: () => Promise<void>): HTMLElement[] {
   const dc = settings.desktopControl;
-  const routeBox = h("div", { class: "hub-note", text: t("Checking active model capabilities…") });
-  const rolesContainer = h("div");
+  const routeBox = h("div");
   const refreshBanner = () => {
-    clear(rolesContainer);
-    rolesContainer.append(modelRolesBanner(settings));
     void FlowBridge.voiceRouteInfo("control").then((info) => {
       clear(routeBox);
       if (!info) return;
-      const tag = info.limitedTextOnly
-        ? h("span", {
-            style: "color:#f7b32b;font-weight:600",
-            text: t("Limited Text-Only Mode ({0}/{1}): screenshots and visual click actions are paused; switch to a multimodal model for full control.", {
-              0: info.providerId,
-              1: info.model || "default",
-            }),
-          })
-        : h("span", {
-            style: "color:#34d399;font-weight:600",
-            text: t("Multimodal Active ({0}/{1}): vision + UI Automation ready.", {
-              0: info.providerId,
-              1: info.model || "default",
-            }),
-          });
-      routeBox.append(tag);
+      const pName = PROVIDERS.find((p) => p.id === info.providerId)?.name ?? info.providerId;
+      const note = info.usedFallback
+        ? (info.fallbackReason ?? t("Fallback active"))
+        : info.limitedTextOnly
+          ? t("Text-only (no screenshot capture)")
+          : t("Multimodal (vision + UI Automation)");
+      routeBox.append(
+        activeRoleBadge(
+          t("Active Computer & MCP model"),
+          pName,
+          info.model || "default",
+          note,
+          info.usedFallback || info.limitedTextOnly ? "warn" : "ok",
+        ),
+      );
     });
   };
   refreshBanner();
@@ -88,8 +84,6 @@ export function controlSection(settings: Settings, save: () => Promise<void>): H
   return [
     label(t("Desktop access & model gate")),
     card(
-      rolesContainer,
-      divider(),
       routeBox,
       divider(),
       row(

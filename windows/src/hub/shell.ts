@@ -15,7 +15,7 @@ import { searchSettings, type SettingsSearchHit } from "./search";
 export type PageId =
   | "dictation" | "notes" | "insights" | "dictionary" | "snippets" | "styles" | "flowsettings"
   | "general" | "pills" | "agents" | "chat" | "music" | "clipboard" | "notifications" | "focus" | "weather" | "capture" | "integrations" | "phone" | "shortcuts"
-  | "speech" | "voice" | "control"
+  | "speech" | "voice" | "control" | "onboarding"
   | "mailOverview" | "mailRules" | "mailBanned" | "mailVIP";
 
 interface PageDef {
@@ -67,7 +67,7 @@ export const MAIL_PAGES: PageDef[] = [
   { id: "mailVIP", icon: "star", title: () => t("VIP") },
 ];
 
-const ALL = [...FLOW_PAGES, ...NOTCH_PAGES, ...AI_CONTROL_PAGES, ...MAIL_PAGES];
+const ALL = [...FLOW_PAGES, ...NOTCH_PAGES, ...AI_CONTROL_PAGES, ...MAIL_PAGES, { id: "onboarding" as PageId, icon: "sliders", title: () => t("Setup Walkthrough") }];
 
 /** What a page gets to draw itself and reach the rest of the window. */
 export interface HubContext {
@@ -90,13 +90,17 @@ export interface HubOptions {
   flowPages: Partial<Record<PageId, FlowPageRenderer>>;
   /** Draws the island's settings for one of the Notch pages into `container`. */
   renderNotch(page: PageId, container: HTMLElement): Promise<void>;
+  /** Hide legacy Flow dictation/stats sidebar group temporarily. */
+  hideFlow?: boolean;
+  /** Initial page shown on Hub open (e.g. "onboarding" on fresh installs). */
+  initialPage?: PageId;
 }
 
 const DEFAULT_STATUS: FlowStatus = {
   prefs: {
     enabled: false, key: "right_ctrl", keyCombo: [], edge: "bottom", hidePill: false, mic: "", keepDays: 30, cleanup: false,
     defaultStyle: "natural", summaryEngine: "claude", openAtLaunch: true, voice: false, voiceOutput: "system", voiceGender: "female", muteOthers: true,
-    oneTapHandsFree: false, wakePhrase: "Minerva", wakeSensitivity: 0.5,
+    oneTapHandsFree: false, wakePhrase: "Minerva", wakeSensitivity: 0.7,
     keepVoiceModelInMemory: false, voiceModelUnloadMinutes: 5,
   },
   models: { parakeet: { state: "missing" }, downloadMb: 700 },
@@ -255,7 +259,7 @@ export async function startHub(root: HTMLElement, opts: HubOptions) {
     }
     return heading;
   };
-  group("Flow", FLOW_PAGES);
+  if (!opts.hideFlow) group("Flow", FLOW_PAGES);
   const notchGroup = group(t("Notch"), NOTCH_PAGES);
   const aiGroup = group(t("Voice & AI"), AI_CONTROL_PAGES);
   if (status.platform === "windows") group("Mail", MAIL_PAGES);
@@ -332,7 +336,8 @@ export async function startHub(root: HTMLElement, opts: HubOptions) {
   clear(root);
   root.append(side, h("main", { class: "hub-panel" }, scroll));
   drawStatus();
-  await show(current);
+  const startPage: PageId = opts.initialPage ?? (opts.hideFlow ? "general" : current);
+  await show(startPage);
 
   void onEvent<string>("hub-page", (page) => {
     const id = (page === "settings" ? "flowsettings" : page) as PageId;
@@ -358,5 +363,6 @@ export async function startHub(root: HTMLElement, opts: HubOptions) {
       void show(current);
     },
     current: () => current,
+    navigate: (page: PageId) => void show(page),
   };
 }

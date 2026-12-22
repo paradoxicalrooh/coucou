@@ -26,6 +26,7 @@ impl Default for Brain {
 pub struct Reply {
     pub text: String,
     pub acted: bool,
+    pub error: Option<String>,
 }
 
 fn tools(include_desktop_visual: bool) -> Vec<Value> {
@@ -182,7 +183,7 @@ impl Brain {
             } else {
                 result
             };
-            return Some(Reply { text: spoken, acted });
+            return Some(Reply { text: spoken, acted, error: None });
         }
 
         let settings = app
@@ -201,6 +202,7 @@ impl Brain {
             return Some(Reply {
                 text: crate::i18n::t("Limited text-only mode is active with this model: switch to a multimodal model in Settings → Chat for screen access."),
                 acted: false,
+                error: None,
             });
         }
         let include_visual = desktop_enabled && route.is_multimodal;
@@ -238,7 +240,8 @@ impl Brain {
                     if self.messages.last().is_some_and(|m| m["content"].is_string()) {
                         self.messages.pop();
                     }
-                    return acted.then(|| Reply { text: String::new(), acted });
+                    let short: String = err.chars().take(160).collect();
+                    return Some(Reply { text: String::new(), acted, error: (!acted).then_some(short) });
                 }
             };
             let content = turn["content"].as_array().cloned().unwrap_or_default();
@@ -256,16 +259,35 @@ impl Brain {
                 break;
             }
             let mut results = Vec::new();
+            let mut pending_images = Vec::new();
             for u in uses {
-                let (result, did) = super::run_tool(app, u["name"].as_str().unwrap_or(""), &u["input"]);
+                let name = u["name"].as_str().unwrap_or("");
+                let (result, img_opt, did) = if name == "desktop_screenshot" {
+                    crate::desktop_control::tool_screenshot_with_image(app)
+                } else {
+                    let (r, d) = super::run_tool(app, name, &u["input"]);
+                    (r, None, d)
+                };
                 acted |= did;
                 results.push(json!({ "type": "tool_result", "tool_use_id": u["id"], "content": result }));
+                if let Some(b64) = img_opt {
+                    pending_images.push(json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": "image/png", "data": b64 }
+                    }));
+                }
             }
-            self.messages.push(json!({ "role": "user", "content": results }));
+            if !pending_images.is_empty() {
+                let mut combined = results;
+                combined.extend(pending_images);
+                self.messages.push(json!({ "role": "user", "content": combined }));
+            } else {
+                self.messages.push(json!({ "role": "user", "content": results }));
+            }
             spoken.clear();
         }
         self.repair();
-        Some(Reply { text: spoken_text(&spoken), acted })
+        Some(Reply { text: spoken_text(&spoken), acted, error: None })
     }
 
     fn respond_local_server(
@@ -295,7 +317,8 @@ impl Brain {
                     if self.messages.last().is_some_and(|m| m["role"] == "user" && m["content"].is_string()) {
                         self.messages.pop();
                     }
-                    return acted.then(|| Reply { text: String::new(), acted });
+                    let short: String = err.chars().take(160).collect();
+                    return Some(Reply { text: String::new(), acted, error: (!acted).then_some(short) });
                 }
             };
             if let Some(text) = msg["content"].as_str() {
@@ -309,21 +332,39 @@ impl Brain {
                 break;
             }
             self.messages.push(msg);
+            let mut pending_images = Vec::new();
             for tc in tool_calls {
                 let name = tc["function"]["name"].as_str().unwrap_or("");
                 let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
-                let (result, did) = super::run_tool(app, name, &args);
+                let (result, img_opt, did) = if name == "desktop_screenshot" {
+                    crate::desktop_control::tool_screenshot_with_image(app)
+                } else {
+                    let (r, d) = super::run_tool(app, name, &args);
+                    (r, None, d)
+                };
                 acted |= did;
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc["id"],
                     "content": result,
                 }));
+                if let Some(b64) = img_opt {
+                    pending_images.push(b64);
+                }
+            }
+            for b64 in pending_images {
+                self.messages.push(json!({
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Here is the captured screenshot of the user's screen." },
+                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+                    ]
+                }));
             }
             spoken.clear();
         }
-        Some(Reply { text: spoken_text(&spoken), acted })
+        Some(Reply { text: spoken_text(&spoken), acted, error: None })
     }
 
     fn respond_openai_compat(
@@ -351,7 +392,8 @@ impl Brain {
                     if self.messages.last().is_some_and(|m| m["role"] == "user" && m["content"].is_string()) {
                         self.messages.pop();
                     }
-                    return acted.then(|| Reply { text: String::new(), acted });
+                    let short: String = err.chars().take(160).collect();
+                    return Some(Reply { text: String::new(), acted, error: (!acted).then_some(short) });
                 }
             };
             if let Some(text) = msg["content"].as_str() {
@@ -365,21 +407,39 @@ impl Brain {
                 break;
             }
             self.messages.push(msg);
+            let mut pending_images = Vec::new();
             for tc in tool_calls {
                 let name = tc["function"]["name"].as_str().unwrap_or("");
                 let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
                 let args: Value = serde_json::from_str(args_str).unwrap_or_else(|_| json!({}));
-                let (result, did) = super::run_tool(app, name, &args);
+                let (result, img_opt, did) = if name == "desktop_screenshot" {
+                    crate::desktop_control::tool_screenshot_with_image(app)
+                } else {
+                    let (r, d) = super::run_tool(app, name, &args);
+                    (r, None, d)
+                };
                 acted |= did;
                 self.messages.push(json!({
                     "role": "tool",
                     "tool_call_id": tc["id"],
                     "content": result,
                 }));
+                if let Some(b64) = img_opt {
+                    pending_images.push(b64);
+                }
+            }
+            for b64 in pending_images {
+                self.messages.push(json!({
+                    "role": "user",
+                    "content": [
+                        { "type": "text", "text": "Here is the captured screenshot of the user's screen." },
+                        { "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{b64}") } }
+                    ]
+                }));
             }
             spoken.clear();
         }
-        Some(Reply { text: spoken_text(&spoken), acted })
+        Some(Reply { text: spoken_text(&spoken), acted, error: None })
     }
 
     /// Keeps the last exchanges, never cutting between a tool call and its result.

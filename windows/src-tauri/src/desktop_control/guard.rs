@@ -21,6 +21,154 @@ static LAST_ESC_DOWN: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex:
 static PENDING_CONFIRMS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
+static REPEAT_GUARD: LazyLock<Mutex<RepeatGuard>> = LazyLock::new(|| Mutex::new(RepeatGuard::default()));
+static PROGRESS_GUARD: LazyLock<Mutex<ProgressGuard>> = LazyLock::new(|| Mutex::new(ProgressGuard::default()));
+
+const REPEAT_ACTION_LIMIT: usize = 4;
+const NO_PROGRESS_LIMIT: u8 = 3;
+
+#[derive(Debug, Default)]
+pub struct RepeatGuard {
+    last_sig: Option<String>,
+    streak: usize,
+}
+
+impl RepeatGuard {
+    pub fn record_and_blocks(&mut self, sig: &str) -> bool {
+        if self.last_sig.as_deref() == Some(sig) {
+            self.streak = self.streak.saturating_add(1);
+        } else {
+            self.last_sig = Some(sig.to_string());
+            self.streak = 1;
+        }
+        self.streak >= REPEAT_ACTION_LIMIT
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct ProgressGuard {
+    last_hash: Option<u64>,
+    ineffective: u8,
+}
+
+impl ProgressGuard {
+    pub fn record_after_hash(&mut self, before: u64, after: u64) -> bool {
+        if before == after && self.last_hash == Some(after) {
+            self.ineffective = self.ineffective.saturating_add(1);
+        } else if before == after {
+            self.ineffective = self.ineffective.saturating_add(1);
+        } else {
+            self.ineffective = 0;
+        }
+        self.last_hash = Some(after);
+        self.ineffective >= NO_PROGRESS_LIMIT
+    }
+
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+
+pub fn check_repeat_guard(sig: &str) -> bool {
+    REPEAT_GUARD.lock().unwrap().record_and_blocks(sig)
+}
+
+pub fn check_progress_guard(before: u64, after: u64) -> bool {
+    PROGRESS_GUARD.lock().unwrap().record_after_hash(before, after)
+}
+
+/// Multilingual destructive button label check (ported from DeskDive `src/control/gate.rs`).
+pub fn destructive(label: &str) -> bool {
+    if label.trim().is_empty() {
+        return false;
+    }
+    if [
+        "删除", "刪除", "移除", "清空", "支付", "付款", "转账", "轉帳", "发送", "發送", "确认",
+        "確認", "提交", "覆盖", "覆蓋", "购买", "購買", "授权", "授權", "削除", "送信", "支払",
+        "購入", "삭제", "전송", "결제", "हटाएं", "मिटाएं", "भेजें", "भुगतान",
+    ]
+    .iter()
+    .any(|word| label.contains(word))
+    {
+        return true;
+    }
+    label
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric() || matches!(c, '\u{3400}'..='\u{9fff}'))
+        .any(|word| {
+            matches!(
+                word,
+                "delete"
+                    | "remove"
+                    | "trash"
+                    | "erase"
+                    | "send"
+                    | "submit"
+                    | "purchase"
+                    | "buy"
+                    | "pay"
+                    | "checkout"
+                    | "transfer"
+                    | "overwrite"
+                    | "uninstall"
+                    | "format"
+                    | "reset"
+                    | "eliminar"
+                    | "borrar"
+                    | "enviar"
+                    | "pagar"
+                    | "supprimer"
+                    | "effacer"
+                    | "envoyer"
+                    | "payer"
+                    | "löschen"
+                    | "senden"
+                    | "bezahlen"
+                    | "kaufen"
+                    | "excluir"
+                    | "apagar"
+                    | "удалить"
+                    | "отправить"
+                    | "оплатить"
+                    | "купить"
+            )
+        })
+}
+
+/// Detects destructive shell commands inside typed text (ported from DeskDive `src/control/gate.rs`).
+pub fn shell_destructive(text: &str) -> bool {
+    text.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+        .any(|word| {
+            matches!(
+                word,
+                "rm" | "rmdir"
+                    | "del"
+                    | "erase"
+                    | "shred"
+                    | "unlink"
+                    | "mkfs"
+                    | "dd"
+                    | "wipefs"
+                    | "truncate"
+                    | "chmod"
+                    | "chown"
+                    | "remove-item"
+                    | "diskpart"
+                    | "icacls"
+            )
+        })
+}
+
+/// True when the active window snapshot reports a focused/visible password input control.
+pub fn is_focused_password_control() -> bool {
+    let snap = super::desktop_control_snapshot();
+    snap.nodes.iter().any(|n| n.is_password)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +181,8 @@ pub struct ConfirmRequest {
 pub fn reset_abort() {
     ABORTED.store(false, Ordering::SeqCst);
     *LAST_AGENT_POS.lock().unwrap() = None;
+    REPEAT_GUARD.lock().unwrap().reset();
+    PROGRESS_GUARD.lock().unwrap().reset();
 }
 
 pub fn abort() {
@@ -177,9 +327,25 @@ pub fn restore_foreground_hwnd(raw: isize) {
             return;
         }
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
-        let hwnd = HWND(raw as *mut core::ffi::c_void);
-        let _ = unsafe { SetForegroundWindow(hwnd) };
+        use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow,
+        };
+        let target = HWND(raw as *mut core::ffi::c_void);
+        unsafe {
+            let cur_fg = GetForegroundWindow();
+            let fg_tid = if !cur_fg.0.is_null() {
+                GetWindowThreadProcessId(cur_fg, None)
+            } else {
+                0
+            };
+            let this_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0 && fg_tid != this_tid && AttachThreadInput(this_tid, fg_tid, true).as_bool();
+            let _ = SetForegroundWindow(target);
+            if attached {
+                let _ = AttachThreadInput(this_tid, fg_tid, false);
+            }
+        }
     }
     #[cfg(not(windows))]
     let _ = raw;
@@ -220,6 +386,20 @@ pub fn classify_action_in_context(
     keys: &[String],
     foreground_title: &str,
 ) -> ActionRisk {
+    classify_action_full(mode, kind, keys, foreground_title, "", "", false)
+}
+
+/// Full DeskDive-style action classification checking dangerous hotkeys, sensitive windows,
+/// password inputs, destructive button labels, and destructive shell text.
+pub fn classify_action_full(
+    mode: &str,
+    kind: &str,
+    keys: &[String],
+    foreground_title: &str,
+    target_label: &str,
+    typed_text: &str,
+    password_field_present: bool,
+) -> ActionRisk {
     let has = |needle: &str| keys.iter().any(|k| k.eq_ignore_ascii_case(needle));
     let dangerous_hotkey = (has("r") && has("win"))
         || (has("f4") && has("alt"))
@@ -233,6 +413,12 @@ pub fn classify_action_in_context(
         return ActionRisk::NeedsConfirm;
     }
     if mode.eq_ignore_ascii_case("strict") {
+        return ActionRisk::NeedsConfirm;
+    }
+    if matches!(kind, "click" | "double_click" | "right_click") && destructive(target_label) {
+        return ActionRisk::NeedsConfirm;
+    }
+    if kind == "type" && (password_field_present || shell_destructive(typed_text)) {
         return ActionRisk::NeedsConfirm;
     }
     if mode.eq_ignore_ascii_case("auto") {
@@ -314,6 +500,43 @@ mod tests {
         assert_eq!(
             classify_action_in_context("auto", "type", &[], "YouTube - Google Chrome"),
             ActionRisk::Safe
+        );
+    }
+
+    #[test]
+    fn deskdive_guards_block_repeats_no_progress_destructive_and_passwords() {
+        let mut rg = RepeatGuard::default();
+        assert!(!rg.record_and_blocks("click:10:20"));
+        assert!(!rg.record_and_blocks("click:10:20"));
+        assert!(!rg.record_and_blocks("click:10:20"));
+        assert!(rg.record_and_blocks("click:10:20"));
+
+        let mut pg = ProgressGuard::default();
+        assert!(!pg.record_after_hash(42, 42));
+        assert!(!pg.record_after_hash(42, 42));
+        assert!(pg.record_after_hash(42, 42));
+        assert!(!pg.record_after_hash(42, 99));
+
+        assert!(destructive("Delete account"));
+        assert!(destructive("Send message"));
+        assert!(destructive("Pay now"));
+        assert!(destructive("भेजें"));
+        assert!(!destructive("Play music"));
+
+        assert!(shell_destructive("rm -rf /tmp/test"));
+        assert!(!shell_destructive("hello youtube"));
+
+        assert_eq!(
+            classify_action_full("auto", "click", &[], "Chrome", "Delete forever", "", false),
+            ActionRisk::NeedsConfirm
+        );
+        assert_eq!(
+            classify_action_full("auto", "type", &[], "Chrome", "", "secret123", true),
+            ActionRisk::NeedsConfirm
+        );
+        assert_eq!(
+            classify_action_full("auto", "type", &[], "Chrome", "", "rm -rf foo", false),
+            ActionRisk::NeedsConfirm
         );
     }
 }

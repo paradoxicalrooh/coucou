@@ -133,6 +133,10 @@ pub struct Prefs {
     pub stt_cloud_model: String,
     /// Custom OpenAI-compatible `/v1/audio/transcriptions` URL when `stt_backend == "custom_stt"`.
     pub stt_custom_url: String,
+    /// Speech language code: "en_hi" (default: en-IN + hi-IN), "hi" (hi-IN), "en_in" (en-IN), "en" (en-US), or "auto" (unrestricted).
+    pub stt_language: String,
+    /// Echo cancellation gate for Live voice (default ON for speakers; turn OFF for headphones).
+    pub echo_gate: bool,
     /// Provider for Flow Eloquent polish/cleanup: "" = follow active Chat provider (or auto), else "ollama", "google", "openai", "openrouter", "anthropic", "lmstudio", "custom".
     pub cleanup_provider: String,
     /// Model override for Flow polish/cleanup (e.g. "gemma3:4b" for offline Eloquent mode).
@@ -177,6 +181,8 @@ impl Default for Prefs {
             stt_backend: "parakeet".into(),
             stt_cloud_model: "gpt-4o-mini-transcribe".into(),
             stt_custom_url: String::new(),
+            stt_language: "en_hi".into(),
+            echo_gate: true,
             cleanup_provider: String::new(),
             cleanup_model: String::new(),
             voice_transport: "standard".into(),

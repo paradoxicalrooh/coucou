@@ -452,7 +452,7 @@ pub async fn voice_turn(
             "model": chosen_model,
             "messages": full_msgs,
         });
-        body[p.max_tokens_field] = json!(512);
+        body[p.max_tokens_field] = json!(2048);
         if with_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
         }

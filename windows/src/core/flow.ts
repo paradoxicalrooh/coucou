@@ -46,6 +46,8 @@ export interface RouteTarget {
   isLocalServer: boolean;
   isMultimodal: boolean;
   limitedTextOnly: boolean;
+  usedFallback?: boolean;
+  fallbackReason?: string;
 }
 
 export interface FlowPrefs {
@@ -81,6 +83,8 @@ export interface FlowPrefs {
   sttBackend?: SttBackend;
   sttCloudModel?: string;
   sttCustomUrl?: string;
+  sttLanguage?: "en_hi" | "hi" | "en_in" | "en" | "auto";
+  echoGate?: boolean;
   cleanupProvider?: string;
   cleanupModel?: string;
   voiceTransport?: VoiceTransport;
@@ -231,9 +235,22 @@ export interface PillState {
 }
 
 export interface VoiceView {
-  phase: "listening" | "thinking" | "speaking";
+  phase: "listening" | "thinking" | "speaking" | "paused";
   heard: string;
   answer: string;
+  paused?: boolean;
+  muted?: boolean;
+  pcArmed?: boolean;
+  action?: string | null;
+}
+
+export interface VoiceSessionSnapshot {
+  state: "stopped" | "listening" | "paused" | "muted" | "speaking";
+  active: boolean;
+  paused: boolean;
+  muted: boolean;
+  transport: string;
+  pcArmed: boolean;
 }
 
 export type VoiceOutput = "system" | "elevenlabs" | "off";
@@ -289,6 +306,12 @@ export const FlowBridge = {
   /** On-demand Voice Chat session toggle (listen -> transcribe -> answer). */
   toggleVoiceChat: () => call<boolean>("voice_chat_toggle"),
   voiceChatActive: () => call<boolean>("voice_chat_active"),
+  voiceSessionState: () => call<VoiceSessionSnapshot>("voice_session_state"),
+  voiceSmartToggle: () => call<VoiceSessionSnapshot>("voice_smart_toggle"),
+  voiceSessionPause: () => call<boolean>("voice_session_pause"),
+  voiceSessionResume: () => call<boolean>("voice_session_resume"),
+  voiceSessionStop: () => call<void>("voice_session_stop"),
+  voiceToggleMute: () => call<boolean>("voice_toggle_mute"),
 };
 
 /** One colour per person in a call: you first, then the others. */

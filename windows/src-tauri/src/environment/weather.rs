@@ -125,17 +125,39 @@ pub async fn weather_fetch(
             .ok_or_else(|| "City not found".to_string())?;
         (item.name, item.latitude, item.longitude)
     } else if cfg.auto_locate {
-        let ip: IpGeoItem = client
-            .get("https://ipapi.co/json/")
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        match (ip.latitude, ip.longitude) {
-            (Some(la), Some(lo)) => (ip.city.unwrap_or_else(|| "Local".into()), la, lo),
-            _ => return Ok(None),
+        let mut resolved: Option<(String, f64, f64)> = None;
+        if let Ok(resp) = client.get("https://ipwho.is/").send().await {
+            if let Ok(ip) = resp.json::<IpGeoItem>().await {
+                if let (Some(la), Some(lo)) = (ip.latitude, ip.longitude) {
+                    resolved = Some((ip.city.unwrap_or_else(|| "Local".into()), la, lo));
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Ok(resp) = client.get("https://ipapi.co/json/").send().await {
+                if let Ok(ip) = resp.json::<IpGeoItem>().await {
+                    if let (Some(la), Some(lo)) = (ip.latitude, ip.longitude) {
+                        resolved = Some((ip.city.unwrap_or_else(|| "Local".into()), la, lo));
+                    }
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Ok(resp) = client.get("https://get.geojs.io/v1/ip/geo.json").send().await {
+                if let Ok(v) = resp.json::<serde_json::Value>().await {
+                    if let (Some(la), Some(lo)) = (
+                        v["latitude"].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v["latitude"].as_f64()),
+                        v["longitude"].as_str().and_then(|s| s.parse::<f64>().ok()).or_else(|| v["longitude"].as_f64()),
+                    ) {
+                        let city = v["city"].as_str().unwrap_or("Local").to_string();
+                        resolved = Some((city, la, lo));
+                    }
+                }
+            }
+        }
+        match resolved {
+            Some(loc) => loc,
+            None => return Err("Could not auto-locate city. Enter a city in Settings → Weather.".into()),
         }
     } else {
         return Ok(None);

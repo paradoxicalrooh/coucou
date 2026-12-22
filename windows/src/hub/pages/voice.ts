@@ -5,17 +5,17 @@
 import { h, clear } from "../../views/dom";
 import { t } from "../../i18n/i18n";
 import { Bridge } from "../../core/bridge";
-import { PROVIDERS } from "../../core/providers";
+import { PROVIDERS, providerDef } from "../../core/providers";
 import { FlowBridge, type LiveDriver, type VoiceOutput, type VoiceTransport } from "../../core/flow";
 import type { HubContext } from "../shell";
-import { button, card, divider, label, modelRolesBanner, row, searchableModelField, segmented, select, toggle } from "../ui";
+import { activeRoleBadge, button, card, divider, invalidateModelCache, label, row, searchableModelField, segmented, select, toggle } from "../ui";
 import { modelsControl } from "./flowsettings";
 
 const ELEVEN = "elevenlabs-api-key";
 const LIVE_KEY = "live-api-key";
 const KEY_STORE = navigator.userAgent.includes("Windows") ? "Windows Credential Manager" : "Secret Service (GNOME Keyring, KWallet)";
 
-function secretKeyEditor(secretKey: string, placeholder: string): HTMLElement {
+function secretKeyEditor(secretKey: string, placeholder: string, onChanged?: () => void): HTMLElement {
   const box = h("div", { style: "display:flex;align-items:center;gap:8px" });
   const draw = async () => {
     const present = (await Bridge.secretPresent(secretKey)) ?? false;
@@ -23,7 +23,7 @@ function secretKeyEditor(secretKey: string, placeholder: string): HTMLElement {
     if (present) {
       box.append(
         h("span", { class: "hub-note", style: "color:var(--hub-green)", text: `✓ ${t("Key saved in the {store}.", { store: KEY_STORE })}` }),
-        button(t("Remove"), () => void Bridge.secretClear(secretKey).then(draw), "", true),
+        button(t("Remove"), () => void Bridge.secretClear(secretKey).then(() => { onChanged?.(); return draw(); }), "", true),
       );
       return;
     }
@@ -31,7 +31,7 @@ function secretKeyEditor(secretKey: string, placeholder: string): HTMLElement {
     const save = button(t("Save key"), () => {
       const value = input.value.trim();
       if (!value) return;
-      void Bridge.secretSet(secretKey, value).then(draw, () => input.classList.add("err"));
+      void Bridge.secretSet(secretKey, value).then(() => { onChanged?.(); return draw(); }, () => input.classList.add("err"));
     }, "primary", true);
     input.addEventListener("keydown", (e) => {
       if (e.key === "Enter") save.click();
@@ -53,30 +53,57 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
   let bootSettings = boot?.settings;
   const activeChatProvider = bootSettings?.chatProvider ?? "anthropic";
 
+  const saveVoiceSettings = async (patch: { voiceProvider?: string; voiceModel?: string }) => {
+    const fresh = (await Bridge.boot())?.settings ?? bootSettings;
+    if (!fresh) return;
+    bootSettings = { ...fresh, ...patch };
+    await Bridge.saveSettings(bootSettings);
+  };
+
   const rolesBannerBox = h("div");
-  const routeNote = h("div", { class: "hub-note", text: t("Checking active voice route…") });
+  const routeNote = h("div");
+  const voiceKeyBox = h("div");
+
   const refreshVoiceBanner = () => {
-    if (bootSettings) {
-      clear(rolesBannerBox);
-      rolesBannerBox.append(modelRolesBanner(bootSettings));
-    }
     void FlowBridge.voiceRouteInfo("voice").then((info) => {
+      clear(rolesBannerBox);
       clear(routeNote);
       if (!info) return;
-      routeNote.append(
-        h("span", {
-          style: `color:${info.limitedTextOnly ? "#f7b32b" : "#34d399"};font-weight:600`,
-          text: info.limitedTextOnly
-            ? t("Active model ({0}/{1}) is text-only: Chat & Voice-to-Chat active, screen capture disabled.", {
-                0: info.providerId,
-                1: info.model || "default",
-              })
-            : t("Active model ({0}/{1}) supports vision + voice tools.", {
-                0: info.providerId,
-                1: info.model || "default",
-              }),
-        }),
+      const pName = providerDef(info.providerId).name;
+      const mName = info.model || "default";
+      const note = info.usedFallback
+        ? (info.fallbackReason ?? t("Fallback active"))
+        : info.limitedTextOnly
+          ? t("Text-only")
+          : t("Multimodal");
+      rolesBannerBox.append(
+        activeRoleBadge(
+          t("Active Voice model"),
+          pName,
+          mName,
+          note,
+          info.usedFallback || info.limitedTextOnly ? "warn" : "ok",
+        ),
       );
+      if (transport === "live") {
+        const driverName = driver === "openai_realtime"
+          ? "OpenAI Realtime"
+          : driver === "custom_ws"
+            ? "Custom WebSocket"
+            : "Google Gemini Live";
+        const liveModelName = prefs.liveModel || (driver === "openai_realtime" ? "gpt-4o-realtime-preview" : "gemini-2.5-flash-native-audio-preview-09-2025");
+        routeNote.append(activeRoleBadge(t("Active Live model"), driverName, liveModelName, t("Bidirectional Live"), "ok"));
+      } else {
+        routeNote.append(
+          activeRoleBadge(
+            t("Active Standard model"),
+            pName,
+            mName,
+            info.limitedTextOnly ? t("Text-only") : t("Multimodal"),
+            info.limitedTextOnly ? "warn" : "ok",
+          ),
+        );
+      }
     });
   };
   refreshVoiceBanner();
@@ -87,14 +114,32 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
       ...PROVIDERS.map((p): [string, string] => [p.id, p.name]),
     ];
     let currentVoiceProvider = bootSettings.voiceProvider ?? "";
+    const renderVoiceKeyRow = () => {
+      clear(voiceKeyBox);
+      if (!currentVoiceProvider) return;
+      const pDef = providerDef(currentVoiceProvider);
+      if (!pDef.key) return;
+      const ed = secretKeyEditor(pDef.key, t("Optional API key for {name}", { name: pDef.name }), () => {
+        invalidateModelCache(pDef.id);
+        refreshVoiceBanner();
+      });
+      voiceKeyBox.append(
+        divider(),
+        row(
+          t("{name} API key", { name: pDef.name }),
+          t("Optional key stored in the system keychain for this Voice provider."),
+          ed,
+        ),
+      );
+    };
+    renderVoiceKeyRow();
+
     const voiceModelPicker = searchableModelField(
       () => currentVoiceProvider || activeChatProvider,
       bootSettings.voiceModel ?? "",
       t("Follow Chat model"),
       (val) => {
-        if (!bootSettings) return;
-        bootSettings = { ...bootSettings, voiceModel: val };
-        void Bridge.saveSettings(bootSettings).then(refreshVoiceBanner);
+        void saveVoiceSettings({ voiceModel: val }).then(refreshVoiceBanner);
       },
       250,
     );
@@ -108,11 +153,11 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
           t("Optional dedicated provider for Voice answers; defaults to your Chat provider."),
           select(voiceProviders, currentVoiceProvider, (v) => {
             currentVoiceProvider = v;
-            if (!bootSettings) return;
-            bootSettings = { ...bootSettings, voiceProvider: v };
-            void Bridge.saveSettings(bootSettings).then(refreshVoiceBanner);
+            renderVoiceKeyRow();
+            void saveVoiceSettings({ voiceProvider: v }).then(refreshVoiceBanner);
           }),
         ),
+        voiceKeyBox,
         divider(),
         row(
           t("Voice model"),
@@ -160,14 +205,16 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
       ["gemini-2.5-flash-native-audio-preview-09-2025", "Gemini 2.5 Flash Native Audio (09-2025)"],
       ["gemini-2.0-flash-live-001", "Gemini 2.0 Flash Live (001)"],
       ["gemini-2.5-flash-preview-native-audio-dialog", "Gemini 2.5 Flash Native Audio Dialog"],
+      ["__custom__", t("Custom model ID")],
     ];
     const presetSel = driver === "gemini_live"
       ? select(
           geminiPresets,
-          geminiPresets.some(([id]) => id === liveModelInput.value) ? liveModelInput.value : geminiPresets[0][0],
+          geminiPresets.some(([id]) => id === liveModelInput.value) ? liveModelInput.value : "__custom__",
           (val) => {
+            if (val === "__custom__") return;
             liveModelInput.value = val;
-            void ctx.setPrefs((p) => (p.liveModel = val));
+            void ctx.setPrefs((p) => (p.liveModel = val)).then(refreshVoiceBanner);
           },
         )
       : null;
@@ -323,6 +370,24 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
     divider(),
     row(t("Wake phrase"), t("Custom words Coucou listens for to wake locally."), wakeInput),
     divider(),
+    row(t("Speech language"), t("Locks Live transcription to avoid random foreign scripts on noise."), select(
+      [
+        ["en_hi", t("English & Hindi (India)")],
+        ["hi", t("Hindi")],
+        ["en_in", t("English (India)")],
+        ["en", t("English (US)")],
+        ["auto", t("Unrestricted auto-detect")],
+      ],
+      prefs.sttLanguage ?? "en_hi",
+      (v) => void ctx.setPrefs((p) => (p.sttLanguage = v as "en_hi" | "hi" | "en_in" | "en" | "auto")),
+    )),
+    divider(),
+    row(
+      t("Echo cancellation gate"),
+      t("Keep ON for speakers so Coucou doesn't hear itself. Turn OFF when using headphones for smoother interruption (barge-in)."),
+      toggle(prefs.echoGate ?? true, (on) => void ctx.setPrefs((p) => (p.echoGate = on))),
+    ),
+    divider(),
     row(t("Wake sensitivity"), t("Higher values pick up quieter speech faster."), sensInput),
     divider(),
     row(t("Voice microphone"), t("Input device used while listening for voice commands."), micSelect),
@@ -334,9 +399,9 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
     divider(),
     row(t("Auto-unload model after (minutes)"), t("Frees RAM after inactivity when Keep voice model in memory is off."), unloadInput),
   );
-  if (prefs.voice && transport === "live") {
-    main.append(h("div", { class: "hub-warn", text: t("Always-on wake listening is paused while Bidirectional Live mode is selected.") }));
-  } else if (prefs.voice && !(status.hasVoiceKey ?? status.hasClaudeKey)) {
+  if (prefs.voice && transport === "live" && localSttReady) {
+    main.append(h("div", { class: "hub-note", text: t("Local wake listening is active: saying your wake phrase starts a Bidirectional Live session.") }));
+  } else if (prefs.voice && !(status.hasVoiceKey ?? status.hasClaudeKey) && transport !== "live") {
     main.append(h("div", { class: "hub-warn", text: t("Add an AI provider key or connect Ollama in Notch → Chat.") }));
   } else if (prefs.voice && !localSttReady) {
     main.append(h("div", { class: "hub-warn", text: t("Download Parakeet or Whisper in Voice & AI → Speech & STT first.") }));

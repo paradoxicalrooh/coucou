@@ -15,6 +15,8 @@ pub fn normalize(text: &str) -> String {
             'ÿ' | 'ý' => 'y',
             'ñ' => 'n',
             c if c.is_alphanumeric() => c,
+            // Preserve Devanagari matras, virama, anusvara, nukta, etc. (combining marks).
+            c if ('\u{0900}'..='\u{097F}').contains(&c) && !matches!(c, '।' | '॥') => c,
             _ => ' ',
         };
         out.push(base);
@@ -142,6 +144,22 @@ fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
     diffs <= 1
 }
 
+fn matches_wake_word(heard: &str, target: &str) -> bool {
+    if heard == target {
+        return true;
+    }
+    if target == "minerva" && matches!(heard, "मिनर्वा" | "मनर्वा" | "मिनरवा" | "minerwa" | "menerva" | "manerva") {
+        return true;
+    }
+    if target == "jiwa" && matches!(heard, "जीवा" | "जिवा" | "jeeva" | "jiva") {
+        return true;
+    }
+    if target.chars().count() >= 5 && edit_distance_at_most_one(heard, target) {
+        return true;
+    }
+    false
+}
+
 /// Custom wake phrase detector: delegates to `after_wake` for the built-in
 /// « OK Coucou » variants, and matches contiguous normalized word sequences
 /// for user-defined wake phrases like "Minerva" or "Hey Mochi".
@@ -159,10 +177,9 @@ pub fn after_wake_phrase(text: &str, phrase: &str) -> Option<String> {
     if norm_words.len() < target.len() {
         return None;
     }
-    let single_fuzzy = target.len() == 1 && target[0].chars().count() >= 5;
     for i in 0..=(norm_words.len() - target.len()) {
-        let matched = if single_fuzzy {
-            edit_distance_at_most_one(norm_words[i], target[0])
+        let matched = if target.len() == 1 {
+            matches_wake_word(norm_words[i], target[0])
         } else {
             norm_words[i..i + target.len()] == target[..]
         };
@@ -396,6 +413,10 @@ mod tests {
         assert_eq!(
             after_wake_phrase("Menerva check my mail", "Minerva").as_deref(),
             Some("check my mail")
+        );
+        assert_eq!(
+            after_wake_phrase("मिनर्वा chrome kholo", "Minerva").as_deref(),
+            Some("chrome kholo")
         );
         assert_eq!(after_wake_phrase("Minerva!", "Minerva").as_deref(), Some(""));
     }

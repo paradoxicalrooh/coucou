@@ -219,6 +219,8 @@ export interface Settings {
   controlModel?: string;
   /** Settings → Computer Control: DeskDive-style gated UI Automation, capture & input. */
   desktopControl: DesktopControlSettings;
+  /** First-run setup walkthrough completed. */
+  onboardingCompleted?: boolean;
 }
 
 export interface DesktopControlSettings {
@@ -395,6 +397,7 @@ export const DEFAULT_SETTINGS: Settings = {
   controlProvider: "",
   controlModel: "",
   desktopControl: { ...DEFAULT_DESKTOP_CONTROL_SETTINGS },
+  onboardingCompleted: false,
 };
 
 type Listener = () => void;

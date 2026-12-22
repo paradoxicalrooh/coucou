@@ -32,9 +32,8 @@ import {
 import { h, clear } from "../views/dom";
 import { DEFAULT_ACCENTS, drawSeekbarCanvas } from "../core/music_art";
 import { startHub, type PageId } from "../hub/shell";
-import { modelRolesBanner } from "../hub/ui";
+import { activeRoleBadge, invalidateModelCache, searchableModelField } from "../hub/ui";
 import { FLOW_PAGE_RENDERERS } from "../hub/pages";
-import { claudeModelControl } from "./claude-models";
 import { agentsSection, terminalCliSection } from "./agents";
 import { phoneSection } from "./phone";
 import { controlSection } from "./control";
@@ -58,7 +57,7 @@ let version = "";
 const windowRoot = document.getElementById("hub")!;
 /** Where the Notch page being shown draws its sections. */
 let root: HTMLElement = windowRoot;
-let hub: { redraw(): void; current(): PageId } | null = null;
+let hub: { redraw(): void; current(): PageId; navigate(page: PageId): void } | null = null;
 
 async function save() {
   await Bridge.saveSettings(settings);
@@ -455,86 +454,6 @@ function subscriptionsSection(): HTMLElement {
   );
 }
 
-// ── Claude API section ────────────────────────────────────────────────────────
-
-/** The state line under Claude: the key, else Claude Code (switched on above), else what is missing. */
-function apiState(hasKey: boolean, relay: boolean): string {
-  if (hasKey) return t("Key saved in the {store}.", { store: KEY_STORE });
-  return relay
-    ? t("No key: the chat can go through your Claude subscription above.")
-    : t("No key yet — the chat needs one.");
-}
-
-function apiSection(hasKey: boolean, relay: boolean): HTMLElement {
-  const dot = statusDot(hasKey || relay);
-  const state = h("span", { class: "hint", text: apiState(hasKey, relay) });
-
-  const field = h("input", {
-    type: "password",
-    placeholder: hasKey ? `••••••••••••  ${t("(stored)")}` : "sk-ant-...",
-    style: "flex:1 1 auto;min-width:0",
-    autocomplete: "off",
-    spellcheck: "false",
-  }) as HTMLInputElement;
-
-  const saveBtn = h("button", { class: "primary", text: t("Save key") });
-  const clearBtn = h("button", { class: "danger", text: t("Remove") });
-  const feedback = h("div", {});
-
-  async function refresh() {
-    const present = (await Bridge.secretPresent("anthropic-api-key")) ?? false;
-    const ready = (await Bridge.claudeReady()) ?? false;
-    dot.style.background = ready ? "#22c55e" : "#f4505e";
-    state.textContent = apiState(present, ready && !present);
-    field.placeholder = present ? `••••••••••••  ${t("(stored)")}` : "sk-ant-...";
-    clearBtn.style.display = present ? "" : "none";
-    void model.reload(present);
-  }
-
-  saveBtn.addEventListener("click", async () => {
-    const value = field.value.trim();
-    if (!value) return;
-    clear(feedback);
-    try {
-      await Bridge.secretSet("anthropic-api-key", value);
-      field.value = "";
-      feedback.append(h("div", { class: "notice ok", text: t("Saved. It never touches disk.") }));
-      await refresh();
-    } catch (err) {
-      feedback.append(h("div", { class: "notice err", text: t("Could not save: {error}", { error: String(err) }) }));
-    }
-  });
-
-  clearBtn.addEventListener("click", async () => {
-    clear(feedback);
-    try {
-      await Bridge.secretClear("anthropic-api-key");
-      feedback.append(h("div", { class: "notice ok", text: t("Key removed.") }));
-      await refresh();
-    } catch (err) {
-      feedback.append(h("div", { class: "notice err", text: t("Could not remove: {error}", { error: String(err) }) }));
-    }
-  });
-
-  const model = claudeModelControl(() => settings.model, async (value) => {
-    await Bridge.saveSettings({ ...settings, model: value });
-    settings.model = value;
-  });
-  void model.reload(hasKey);
-
-  clearBtn.style.display = hasKey ? "" : "none";
-
-  return h(
-    "section",
-    {},
-    h("h2", {}, dot, h("span", { text: "Claude" })),
-    state,
-    h("div", { class: "row" }, h("label", { text: t("API key") }), field, saveBtn, clearBtn),
-    model.element,
-    feedback,
-  );
-}
-
 // ── Active pills section ──────────────────────────────────────────────────────
 
 /**
@@ -643,78 +562,139 @@ const CHAT_STRINGS = {
 };
 
 interface CloudDef {
-  id: "google" | "openai" | "openrouter";
+  id: "anthropic" | "google" | "openai" | "openrouter";
   name: string;
   placeholder: string;
   where: string;
 }
 
 const CLOUD: CloudDef[] = [
+  { id: "anthropic", name: "Anthropic (Claude)", placeholder: "sk-ant-…", where: "console.anthropic.com" },
   { id: "google", name: "Google AI", placeholder: "AIza…", where: "aistudio.google.com" },
   { id: "openai", name: "OpenAI", placeholder: "sk-…", where: "platform.openai.com" },
   { id: "openrouter", name: "OpenRouter", placeholder: "sk-or-…", where: "openrouter.ai/keys" },
 ];
 
-function chatProvidersSection(
+function allProvidersSection(
+  hasClaudeKey: boolean,
+  claudeRelay: boolean,
   present: Record<string, boolean>,
   keyChanged: (key: string, on: boolean) => void,
+  onModelChanged: () => void,
 ): HTMLElement {
-  const list = h("div", { style: "display:flex;flex-direction:column;gap:8px" });
-  for (const def of CLOUD) {
-    const p = providerDef(def.id);
-    const key = p.key!;
-    const input = h("input", {
-      type: "password",
-      placeholder: present[key] ? CHAT_STRINGS.stored : def.placeholder,
-      autocomplete: "off",
-      spellcheck: "false",
-      style: "flex:1 1 auto;min-width:0",
-    }) as HTMLInputElement;
-    const dotEl = statusDot(present[key] ?? false);
-    const saveBtn = h("button", { text: CHAT_STRINGS.save });
-    const removeBtn = h("button", { class: "danger", text: CHAT_STRINGS.remove });
-    const refresh = () => {
-      input.placeholder = present[key] ? CHAT_STRINGS.stored : def.placeholder;
-      dotEl.style.background = present[key] ? "#22c55e" : "#f4505e";
-      removeBtn.style.display = present[key] ? "" : "none";
-    };
-    saveBtn.addEventListener("click", async () => {
-      const value = input.value.trim();
-      if (!value) return;
-      try {
-        await Bridge.secretSet(key, value);
-        present[key] = true;
-        input.value = "";
-        keyChanged(key, true);
-      } catch {
-        dotEl.style.background = "#f5a524";
-        return;
-      }
-      refresh();
-    });
-    removeBtn.addEventListener("click", async () => {
-      try {
-        await Bridge.secretClear(key);
-        present[key] = false;
-        keyChanged(key, false);
-      } catch {
-        dotEl.style.background = "#f5a524";
-        return;
-      }
-      refresh();
-    });
-    refresh();
-    list.append(
-      h("div", { class: "row" },
-        h("label", {},
-          h("i", { class: "dot", style: `background:${p.accent};margin-right:8px` }),
-          h("span", { text: def.name }),
+  const state: Record<string, boolean> = {
+    ...present,
+    "anthropic-api-key": hasClaudeKey,
+  };
+  const list = h("div", { style: "display:flex;flex-direction:column;gap:14px" });
+  const redraw = () => {
+    clear(list);
+    for (const def of CLOUD) {
+      const p = providerDef(def.id);
+      const key = p.key!;
+      const hasKey = state[key] ?? false;
+      const relayReady = def.id === "anthropic" && !hasKey && claudeRelay;
+      const usable = hasKey || relayReady;
+      const inUse = (settings.chatProvider ?? "anthropic") === def.id;
+
+      const dotEl = statusDot(usable);
+      const useBtn = h("button", {
+        class: inUse ? "" : "primary",
+        text: inUse ? CHAT_STRINGS.inUse : CHAT_STRINGS.useInChat,
+      }) as HTMLButtonElement;
+      useBtn.disabled = inUse;
+      useBtn.addEventListener("click", async () => {
+        settings.chatProvider = def.id;
+        await save();
+        onModelChanged();
+        redraw();
+      });
+
+      const input = h("input", {
+        type: "password",
+        placeholder: hasKey ? CHAT_STRINGS.stored : def.placeholder,
+        autocomplete: "off",
+        spellcheck: "false",
+        style: "flex:1 1 auto;min-width:0",
+      }) as HTMLInputElement;
+      const saveBtn = h("button", { text: CHAT_STRINGS.save });
+      const removeBtn = h("button", { class: "danger", text: CHAT_STRINGS.remove });
+      removeBtn.style.display = hasKey ? "" : "none";
+
+      saveBtn.addEventListener("click", async () => {
+        const value = input.value.trim();
+        if (!value) return;
+        try {
+          await Bridge.secretSet(key, value);
+          state[key] = true;
+          invalidateModelCache(def.id);
+          chatModelCache.delete(def.id);
+          input.value = "";
+          keyChanged(key, true);
+          onModelChanged();
+          redraw();
+        } catch {
+          dotEl.style.background = "#f5a524";
+        }
+      });
+
+      removeBtn.addEventListener("click", async () => {
+        try {
+          await Bridge.secretClear(key);
+          state[key] = false;
+          invalidateModelCache(def.id);
+          chatModelCache.delete(def.id);
+          keyChanged(key, false);
+          onModelChanged();
+          redraw();
+        } catch {
+          dotEl.style.background = "#f5a524";
+        }
+      });
+
+      const block = h("div", { style: "display:flex;flex-direction:column;gap:6px;padding-bottom:10px;border-bottom:1px solid var(--hairline)" },
+        h("div", { class: "row" },
+          h("label", {},
+            h("i", { class: "dot", style: `background:${p.accent};margin-right:8px` }),
+            h("span", { text: def.name }),
+          ),
+          dotEl,
+          useBtn,
         ),
-        input, saveBtn, removeBtn, dotEl,
-      ),
-      h("div", { class: "hint", style: "margin:-4px 0 0 144px", text: t("Key from {site}", { site: def.where }) }),
-    );
-  }
+        h("div", { class: "row" },
+          input, saveBtn, removeBtn,
+        ),
+        h("div", { class: "hint", text: relayReady
+          ? t("No key: the chat can go through your Claude subscription above.")
+          : t("Key from {site}", { site: def.where }),
+        }),
+      );
+
+      if (usable) {
+        const currentVal = def.id === "anthropic" ? settings.model : (settings.chatModels[def.id] ?? "");
+        const modelField = searchableModelField(
+          () => def.id,
+          currentVal,
+          p.defaultModel || t("Search models…"),
+          (val) => {
+            settings = withModel(settings, def.id, val);
+            void save().then(() => {
+              onModelChanged();
+            });
+          },
+          320,
+        );
+        block.append(h("div", { class: "row", style: "align-items:flex-start" },
+          h("label", { text: t("Model") }),
+          modelField,
+        ));
+      }
+
+      list.append(block);
+    }
+  };
+  redraw();
+
   return h(
     "section",
     {},
@@ -1625,6 +1605,10 @@ function generalSection(): HTMLElement {
     ...recapRows(),
     ...updateRows(toggle, version),
     languageRow(),
+    h("div", { class: "row" },
+      h("label", { text: t("Setup Walkthrough") }),
+      h("button", { text: t("Run Setup Walkthrough"), onclick: () => hub?.navigate("onboarding") }),
+    ),
   );
 }
 
@@ -1937,6 +1921,8 @@ async function main() {
   hub = await startHub(windowRoot, {
     version,
     flowPages: FLOW_PAGE_RENDERERS,
+    hideFlow: true,
+    initialPage: settings.onboardingCompleted ? "voice" : "onboarding",
     renderNotch: async (page, container) => {
       notchPage = page;
       root = container;
@@ -2014,13 +2000,20 @@ async function render() {
     general: () => [generalSection()],
     pills: () => [activePillsSection(connected)],
     agents: () => [terminalCliSection(settings, save), claudeSection(status), agentsSection(agents), planSection(status)],
-    chat: () => [
-      chatModelSection(() => settings, (next) => { Object.assign(settings, next); save(); }),
-      subscriptionsSection(),
-      apiSection(hasKey, claudeRelay),
-      chatProvidersSection(chatKeys, keyChanged),
-      localSection(customKey),
-    ],
+    chat: () => {
+      let badgeRefresh = () => {};
+      const modelCard = chatModelSection(
+        () => settings,
+        (next) => { Object.assign(settings, next); void save(); },
+        (fn) => { badgeRefresh = fn; },
+      );
+      return [
+        modelCard,
+        allProvidersSection(hasKey, claudeRelay, chatKeys, keyChanged, () => badgeRefresh()),
+        subscriptionsSection(),
+        localSection(customKey),
+      ];
+    },
     music: () => [musicSection()],
     clipboard: () => [clipboardSection()],
     notifications: () => [notificationsSection()],
@@ -2043,7 +2036,11 @@ async function render() {
 
 const chatModelCache = new Map<string, ModelInfo[]>();
 
-function chatModelSection(getSettings: () => Settings, apply: (next: Settings) => void): HTMLElement {
+function chatModelSection(
+  getSettings: () => Settings,
+  apply: (next: Settings) => void,
+  registerRefresh?: (fn: () => void) => void,
+): HTMLElement {
   let providerId = (getSettings().chatProvider ?? "anthropic") as ProviderId;
   let query = "";
   let loading = false;
@@ -2062,7 +2059,7 @@ function chatModelSection(getSettings: () => Settings, apply: (next: Settings) =
   }) as HTMLInputElement;
 
   const refreshBtn = h("button", { text: t("Refresh") }) as HTMLButtonElement;
-  const activeBar = h("div", { class: "hint" });
+  const activeBar = h("div");
   const listBox = h("div", {
     style: "max-height:180px;overflow-y:auto;display:flex;flex-direction:column;gap:4px;border:1px solid var(--hairline);border-radius:10px;padding:6px;background:rgba(255,255,255,.02)",
   });
@@ -2073,10 +2070,17 @@ function chatModelSection(getSettings: () => Settings, apply: (next: Settings) =
     const p = providerDef(s.chatProvider ?? "anthropic");
     const mm = isModelMultimodal(p.id, current);
     clear(activeBar);
-    activeBar.textContent = mm
-      ? `${p.name}: ${current} · ${t("Multimodal (vision + desktop control)")}`
-      : `${p.name}: ${current} · ${t("Limited · Text-only (no screenshot capture)")}`;
+    activeBar.append(
+      activeRoleBadge(
+        t("Active Chat model"),
+        p.name,
+        current,
+        mm ? t("Multimodal") : t("Text-only"),
+        mm ? "ok" : "warn",
+      ),
+    );
   }
+  registerRefresh?.(renderActiveBar);
 
   function renderList() {
     clear(listBox);
@@ -2168,10 +2172,9 @@ function chatModelSection(getSettings: () => Settings, apply: (next: Settings) =
 
   return h("section", {},
     h("h2", { text: t("Chat model") }),
-    h("div", { class: "hint", text: t("Pick a provider and search models. Used by Notch Chat (and by Voice / Computer & MCP unless overridden).") }),
-    modelRolesBanner(getSettings()),
-    h("div", { class: "row" }, providerSel, searchInput, refreshBtn),
+    h("div", { class: "hint", text: t("Pick a provider and search models for Notch Chat.") }),
     activeBar,
+    h("div", { class: "row" }, providerSel, searchInput, refreshBtn),
     listBox,
   );
 }

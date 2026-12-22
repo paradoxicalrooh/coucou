@@ -2,10 +2,11 @@
 // Mirrors IslandRootView.swift + IslandWindowController.swift.
 
 import { Tracked, Spring, clamp } from "../core/anim";
-import { Bridge, IS_TAURI, onDragDrop, type DragDropPayload } from "../core/bridge";
+import { Bridge, IS_TAURI, onDragDrop, onEvent, type DragDropPayload } from "../core/bridge";
 import {
   CLOSED_BOT_D, CLOSED_H, closedContent, closedIsland, closedWidth, type ClosedContent,
 } from "../core/closed";
+import { FlowBridge } from "../core/flow";
 import { formatFocusClock, type NotchBanner } from "../core/focus";
 import {
   EXPANDED_CORNER, EXPANDED_W, NOTCH_W, PANEL_H, PANEL_W,
@@ -353,7 +354,13 @@ export class Island {
       h("span", { class: "priv-dot mic", title: tl("Microphone active") }),
       h("span", { class: "priv-dot loc", title: tl("Location active") }),
     );
-    this.closedEl = h("div", { id: "island-closed" }, this.closedDot, this.closedText);
+    this.closedEl = h("div", {
+      id: "island-closed",
+      ondblclick: (e) => {
+        e.stopPropagation();
+        void FlowBridge.voiceSmartToggle();
+      },
+    }, this.closedDot, this.closedText);
     this.botGlow = h("div", { id: "bot-glow" });
     this.botCanvas = h("canvas", { id: "bot-canvas" });
     this.greetingCanvas = h("canvas", { id: "greeting-canvas" });
@@ -451,6 +458,10 @@ export class Island {
 
     this.root.append(this.wakeStrip, this.islandEl);
     this.applyGeometry();
+    void onEvent("desktop-open-bell", () => {
+      this.fsm.forceHome();
+      this.expand("bell");
+    });
   }
 
   // ── FSM ─────────────────────────────────────────────────────────────────────

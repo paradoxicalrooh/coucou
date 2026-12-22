@@ -29,6 +29,9 @@ pub struct RouteTarget {
     pub is_local_server: bool,
     pub is_multimodal: bool,
     pub limited_text_only: bool,
+    pub used_fallback: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -76,21 +79,22 @@ pub fn try_fast_path(transcript: &str) -> Option<FastPath> {
 
     match q.as_str() {
         "pause" | "pause music" | "pause the music" | "pause playback" | "play"
-        | "play music" | "resume music" | "resume playback" | "play pause" => {
+        | "play music" | "resume music" | "resume playback" | "play pause"
+        | "gana band karo" | "music band karo" | "gana roko" | "gaana chalao" | "music chalao" => {
             Some(FastPath::Tool {
                 name: "music",
                 args: json!({ "action": "play_pause" }),
                 spoken_ok: "Done.",
             })
         }
-        "next" | "next song" | "next track" | "skip song" | "skip track" => {
+        "next" | "next song" | "next track" | "skip song" | "skip track" | "agla gana" | "agla gaana" => {
             Some(FastPath::Tool {
                 name: "music",
                 args: json!({ "action": "next" }),
                 spoken_ok: "Skipped.",
             })
         }
-        "previous" | "previous song" | "previous track" | "last song" => Some(FastPath::Tool {
+        "previous" | "previous song" | "previous track" | "last song" | "pichla gana" | "pichhla gaana" => Some(FastPath::Tool {
             name: "music",
             args: json!({ "action": "previous" }),
             spoken_ok: "Previous track.",
@@ -101,12 +105,18 @@ pub fn try_fast_path(transcript: &str) -> Option<FastPath> {
             spoken_ok: "Paused.",
         }),
         _ => {
-            if let Some(rest) = q.strip_prefix("open ") {
+            let app_target = q
+                .strip_prefix("open ")
+                .or_else(|| q.strip_prefix("launch "))
+                .or_else(|| q.strip_suffix(" kholo"))
+                .or_else(|| q.strip_suffix(" chalu karo"));
+            if let Some(rest) = app_target {
                 let target = rest.trim();
-                // Single or two-word clean app name without multi-clause sentences.
+                // Single to three-word clean app name without multi-clause sentences.
                 if !target.is_empty()
                     && target.split_whitespace().count() <= 3
                     && !target.contains(" and ")
+                    && !target.contains(" aur ")
                 {
                     return Some(FastPath::Tool {
                         name: "open_app",
@@ -138,7 +148,7 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
         role_provider
     };
     let model_for = |pid: &str| -> String {
-        if role == RouteRole::Voice && !fast_model_override.trim().is_empty() {
+        if role == RouteRole::Voice && role_model.is_empty() && !fast_model_override.trim().is_empty() {
             return fast_model_override.trim().to_string();
         }
         if !role_model.is_empty() && (role_provider.is_empty() || pid == effective_provider) {
@@ -155,7 +165,7 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
         }
     };
 
-    let build = |pid: &str, model: String, is_local: bool| -> RouteTarget {
+    let build = |pid: &str, model: String, is_local: bool, used_fallback: bool, fallback_reason: Option<String>| -> RouteTarget {
         let effective_model = if model.trim().is_empty() {
             openai_compat::provider(pid)
                 .map(|p| p.default_model.to_string())
@@ -170,6 +180,8 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
             is_local_server: is_local,
             is_multimodal,
             limited_text_only: !is_multimodal,
+            used_fallback,
+            fallback_reason,
         }
     };
 
@@ -177,41 +189,42 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
         "ollama" | "lmstudio" | "custom" => {
             if let Some(srv) = local_chat::server(settings, effective_provider) {
                 if !srv.url.trim().is_empty() {
-                    return build(effective_provider, model_for(effective_provider), true);
+                    return build(effective_provider, model_for(effective_provider), true, false, None);
                 }
             }
         }
         "openai" | "google" | "openrouter" => {
             if let Some(p) = openai_compat::provider(effective_provider) {
                 if secrets::present(p.key) {
-                    return build(p.id, model_for(p.id), false);
+                    return build(p.id, model_for(p.id), false, false, None);
                 }
             }
         }
         "anthropic" => {
             if secrets::present(crate::claude::KEY) {
-                return build("anthropic", model_for("anthropic"), false);
+                return build("anthropic", model_for("anthropic"), false, false, None);
             }
         }
         _ => {}
     }
 
+    let reason = Some(format!("No key or server configured for {effective_provider}"));
     if secrets::present(crate::claude::KEY) {
-        return build("anthropic", model_for("anthropic"), false);
+        return build("anthropic", model_for("anthropic"), false, true, reason);
     }
     for p in openai_compat::PROVIDERS {
         if secrets::present(p.key) {
-            return build(p.id, settings.chat_models.get(p.id).cloned().unwrap_or_default(), false);
+            return build(p.id, settings.chat_models.get(p.id).cloned().unwrap_or_default(), false, true, reason);
         }
     }
     for sid in ["ollama", "lmstudio", "custom"] {
         if let Some(srv) = local_chat::server(settings, sid) {
             if !srv.url.trim().is_empty() {
-                return build(sid, settings.chat_models.get(sid).cloned().unwrap_or_default(), true);
+                return build(sid, settings.chat_models.get(sid).cloned().unwrap_or_default(), true, true, reason);
             }
         }
     }
-    build("anthropic", settings.model.clone(), false)
+    build("anthropic", settings.model.clone(), false, effective_provider != "anthropic", reason)
 }
 
 #[tauri::command]

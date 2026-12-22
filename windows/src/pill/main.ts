@@ -24,6 +24,7 @@ let hovered = false;
 let tooltip: string | null = null;
 let unhover: number | null = null;
 let visible = false;
+let menuOpen = false;
 const levels = new Array<number>(BANDS).fill(0);
 const target = new Array<number>(BANDS).fill(0);
 
@@ -106,7 +107,7 @@ function openLength(l: Look): number {
   const hours = state.noteStartedAt ? Date.now() - state.noteStartedAt >= 3_600_000 : false;
   switch (l) {
     case "toolbar":
-      return 150;
+      return 180;
     case "note":
       return vertical() ? 128 : hours ? 152 : 136;
     case "handsFree":
@@ -114,7 +115,7 @@ function openLength(l: Look): number {
     case "message":
       return vertical() ? 76 : measure(messageText() ?? "") + 22 + 9 + 26 + 2;
     case "voice":
-      return 118;
+      return vertical() ? 118 : 148;
     default:
       return 118;
   }
@@ -151,6 +152,78 @@ function noteClock(): HTMLElement {
   return span;
 }
 
+function smartVoiceMode(): "listening" | "muted" | "paused" | "stopped" {
+  const v = state.voice;
+  if (!v) return "stopped";
+  if (v.paused || v.phase === "paused") return "paused";
+  if (v.muted) return "muted";
+  return "listening";
+}
+
+function smartVoiceButton(): HTMLElement {
+  const mode = smartVoiceMode();
+  const b = el("button", `smart-voice ${mode}`);
+  const tip = mode === "listening"
+    ? t("Listening · Click to pause · Right-click for menu")
+    : mode === "muted"
+      ? t("Mic muted · Click to unmute · Right-click for menu")
+      : mode === "paused"
+        ? t("Paused · Click to resume · Right-click for menu")
+        : t("Stopped · Click to start · Right-click for menu");
+  b.title = tip;
+  b.append(el("span", "glyph"));
+  b.addEventListener("click", (e) => {
+    e.stopPropagation();
+    menuOpen = false;
+    void FlowBridge.pillAction("voiceToggle");
+  });
+  b.addEventListener("contextmenu", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    menuOpen = !menuOpen;
+    render();
+  });
+  b.addEventListener("pointerenter", () => {
+    if (tooltip === tip) return;
+    tooltip = tip;
+    render();
+  });
+  b.addEventListener("pointerleave", () => {
+    if (tooltip === tip) {
+      tooltip = null;
+      render();
+    }
+  });
+  return b;
+}
+
+function voiceMenu(): HTMLElement | null {
+  if (!menuOpen) return null;
+  const mode = smartVoiceMode();
+  const m = el("div", "vmenu");
+  const item = (label: string, action: string, danger = false) => {
+    const btn = el("button", danger ? "danger" : "", label);
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      menuOpen = false;
+      void FlowBridge.pillAction(action);
+      render();
+    });
+    return btn;
+  };
+  if (mode === "stopped") {
+    m.append(item(t("Start voice"), "voiceToggle"));
+  } else {
+    m.append(item(mode === "paused" ? t("Resume") : t("Pause"), mode === "paused" ? "voiceResume" : "voicePause"));
+    m.append(item(mode === "muted" ? t("Unmute mic") : t("Mute mic"), "voiceMute"));
+    m.append(item(t("End session"), "voiceStop", true));
+  }
+  const pcOn = Boolean(state.voice?.pcArmed);
+  m.append(item(pcOn ? t("PC control: ON") : t("PC control: OFF"), "voiceTogglePc"));
+  m.append(item(t("Voice & Live settings…"), "voiceSettings"));
+  return m;
+}
+
 function content(l: Look): HTMLElement {
   const c = el("div", "content");
   const key = keyLabel(state.key, platform);
@@ -164,7 +237,13 @@ function content(l: Look): HTMLElement {
         pillButton("mic", t("Dictate · {0}", { 0: key }), () => void FlowBridge.pillAction("dictate")),
         pillButton("record", t("Record a call"), () => void FlowBridge.pillAction("note")),
         pillButton("window", t("Open Coucou"), () => void FlowBridge.pillAction("hub")),
+        smartVoiceButton(),
       );
+      break;
+    }
+    case "voice": {
+      c.style.gap = "6px";
+      c.append(mochiSlot(), barsEl, smartVoiceButton());
       break;
     }
     case "handsFree":
@@ -224,11 +303,13 @@ function bubble(): HTMLElement | null {
     return b;
   }
   const v = state.voice;
-  if (v && (v.heard || v.answer || v.phase === "listening")) {
+  if (v && (v.heard || v.answer || v.phase === "listening" || v.phase === "paused")) {
     const b = el("div", "bubble voice");
-    if (v.heard) b.append(el("span", "heard", v.heard));
+    const top = el("div", "voice-top");
+    const chip = el("span", v.pcArmed ? "pc-chip armed" : "pc-chip", v.pcArmed ? t("PC") : t("Chat"));
+    top.append(chip, el("span", "heard", v.heard || (v.paused ? t("Paused") : v.muted ? t("Mic muted") : t("Listening…"))));
+    b.append(top);
     if (v.answer) b.append(el("span", "answer", v.answer));
-    else if (!v.heard) b.append(el("span", "heard", t("Listening…")));
     return b;
   }
   const text = tooltip ?? (vertical() ? messageText() : null);
@@ -253,7 +334,7 @@ function render() {
   const length = open ? openLength(l) : RESTING_LENGTH;
   const thickness = open ? OPEN_THICKNESS : RESTING_THICKNESS;
   root.className = `${state.edge}${vertical() ? " vertical" : ""}`;
-  const key = `${l}|${state.edge}|${state.phase}|${state.key}|${state.noteStartedAt}|${platform}|${state.voice?.phase ?? ""}`;
+  const key = `${l}|${state.edge}|${state.phase}|${state.key}|${state.noteStartedAt}|${platform}|${state.voice?.phase ?? ""}|${state.voice?.paused ? 1 : 0}|${state.voice?.muted ? 1 : 0}|${menuOpen ? 1 : 0}`;
   if (!capsule || key !== lastKey) {
     lastKey = key;
     const next = el("div", "capsule");
@@ -278,8 +359,9 @@ function render() {
   // pointerenter on the button under the cursor, which renders again, in a
   // loop that also eats every click (the press and the release land on a
   // node that was removed in between).
-  for (const old of root.querySelectorAll(".bubble")) old.remove();
-  const b = bubble();
+  for (const old of root.querySelectorAll(".bubble, .vmenu")) old.remove();
+  const vm = voiceMenu();
+  const b = vm ?? bubble();
   if (b) root.prepend(b);
   if (capsule.parentNode !== root) root.append(capsule);
   mochi.setState(state.phase === "thinking" || state.voice?.phase === "thinking" ? "thinking" : "idle");
@@ -316,7 +398,7 @@ function reportHot() {
     const h = open ? 200 : 96;
     rects.push([state.edge === "left" ? 0 : W - w, (H - h) / 2, w, h]);
   }
-  const b = root.querySelector<HTMLElement>(".bubble");
+  const b = root.querySelector<HTMLElement>(".bubble, .vmenu");
   if (b) {
     const r = b.getBoundingClientRect();
     rects.push([r.left - 6, r.top - 6, r.width + 12, r.height + 12]);

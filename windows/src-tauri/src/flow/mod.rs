@@ -125,6 +125,7 @@ pub fn setup(app: &AppHandle) {
     let prefs = flow.store.lock().unwrap().prefs.clone();
     speech::configure_memory(prefs.keep_voice_model_in_memory, prefs.voice_model_unload_minutes);
     speech::configure_stt(&prefs.stt_backend, &prefs.stt_cloud_model, &prefs.stt_custom_url);
+    speech::configure_stt_language(&prefs.stt_language);
     pill::update(app, |s| {
         s.edge = pill::edge_name(prefs.edge).into();
         s.hide_idle = prefs.hide_pill;
@@ -498,7 +499,8 @@ pub struct FlowStatus {
 pub fn flow_status(app: AppHandle, flow: State<Arc<Flow>>) -> FlowStatus {
     let prefs = flow.store.lock().unwrap().prefs.clone();
     let has_cleanup = cleanup::is_ready(&app, &prefs.cleanup_provider, &prefs.cleanup_model);
-    let has_voice = crate::voice::has_any_brain(&app);
+    let has_voice = crate::voice::has_any_brain(&app)
+        || (prefs.voice_transport == "live" && crate::voice::live::is_ready(&app));
     FlowStatus {
         prefs,
         models: speech::status(),
@@ -544,6 +546,7 @@ pub fn flow_set_prefs(app: AppHandle, flow: State<Arc<Flow>>, prefs: Prefs) {
     }
     speech::configure_memory(prefs.keep_voice_model_in_memory, prefs.voice_model_unload_minutes);
     speech::configure_stt(&prefs.stt_backend, &prefs.stt_cloud_model, &prefs.stt_custom_url);
+    speech::configure_stt_language(&prefs.stt_language);
     if prefs.keep_voice_model_in_memory && speech::is_local_backend() {
         speech::preload();
     }
@@ -757,6 +760,32 @@ pub fn pill_action(app: AppHandle, flow: State<Arc<Flow>>, action: String, id: O
         "cancel" => flow.send(KeyEvent::Cancel),
         "note" => crate::notes::toggle(&app),
         "stopNote" => crate::notes::stop(&app),
+        "voiceToggle" => {
+            let _ = crate::voice::voice_smart_toggle(app.clone());
+        }
+        "voicePause" => {
+            let _ = crate::voice::voice_session_pause(app.clone());
+        }
+        "voiceResume" => {
+            let _ = crate::voice::voice_session_resume(app.clone());
+        }
+        "voiceMute" => {
+            let _ = crate::voice::voice_toggle_mute(app.clone());
+        }
+        "voiceStop" => crate::voice::voice_session_stop(app.clone()),
+        "voiceTogglePc" => {
+            if let Some(shared) = app.try_state::<crate::Shared>() {
+                let updated = {
+                    let mut s = shared.settings.lock().unwrap();
+                    s.desktop_control.enabled = !s.desktop_control.enabled;
+                    s.clone()
+                };
+                let _ = crate::settings::save(&updated);
+                let _ = app.emit("settings-changed", &updated);
+                crate::voice::emit_session_state(&app);
+            }
+        }
+        "voiceSettings" => crate::show_hub(&app, Some("voice")),
         "hub" => crate::show_hub(&app, None),
         "announcement" | "dismiss" => {
             let state = pill::get(&app).map(|p| p.state());

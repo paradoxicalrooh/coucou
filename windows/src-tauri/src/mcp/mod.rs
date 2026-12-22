@@ -112,12 +112,17 @@ fn handle_tool_call(name: &str, args: &Value) -> Value {
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default();
-            if settings.desktop_control.mode.eq_ignore_ascii_case("strict")
-                && matches!(kind, "click" | "double_click" | "right_click" | "type" | "hotkey")
-            {
+            let fg_title = crate::desktop_control::guard::foreground_window_title();
+            let risk = crate::desktop_control::guard::classify_action_in_context(
+                &settings.desktop_control.mode,
+                kind,
+                &keys,
+                &fg_title,
+            );
+            if risk == crate::desktop_control::guard::ActionRisk::NeedsConfirm {
                 return json!({
                     "isError": true,
-                    "content": [{ "type": "text", "text": "Strict Guard mode blocks unattended MCP clicks/typing; switch Computer Control to Balanced or use voice/UI confirmation." }]
+                    "content": [{ "type": "text", "text": "Blocked by Confirmation Gate for unattended MCP call. Switch to Auto mode (for non-sensitive targets) or execute manually." }]
                 });
             }
             let res = match kind {

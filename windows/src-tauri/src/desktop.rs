@@ -29,8 +29,17 @@ use crate::settings::{self, DesktopSpot};
 
 pub const LABEL: &str = "mochi";
 
-/// Side of the square window, logical pixels (DesktopMochiLogic.panelSize).
+/// Side of the square Mochi body box, logical pixels (DesktopMochiLogic.panelSize).
 pub const SIZE: f64 = 120.0;
+/// Full transparent host window around Mochi so placards can open left or right
+/// without creating a second WebView2 process or altering saved spot math.
+pub const HOST_W: f64 = 420.0;
+pub const HOST_H: f64 = 160.0;
+const PAD_Y: f64 = (HOST_H - SIZE) / 2.0;
+
+fn anchor_x(placard_right: bool) -> f64 {
+    if placard_right { 0.0 } else { HOST_W - SIZE }
+}
 /// Kept between him and the edges of the work area (DesktopMochiLogic.clampMargin).
 const MARGIN: f64 = 24.0;
 /// To and from the island (DesktopMochi.swift: 0.45 s, ease in-out).
@@ -86,6 +95,12 @@ pub mod logic {
     pub const HOME_ZONE_H: f64 = crate::island::PANEL_H;
 
     /// Hit test of the round body inside the square window (window-local).
+    /// Chooses whether the placard opens to Mochi's `"right"` (left half of screen)
+    /// or `"left"` (right half of screen) so it never clips off-screen.
+    pub fn placard_side(center_x: f64, work_x: f64, work_w: f64) -> &'static str {
+        if center_x >= work_x + work_w / 2.0 { "left" } else { "right" }
+    }
+
     pub fn is_over_body(local: (f64, f64), size: f64) -> bool {
         let c = size / 2.0;
         let r = size * BODY_RADIUS_FRACTION;
@@ -225,6 +240,10 @@ struct Inner {
     display: Option<(f64, f64)>,
     /// Poll mode: the click-through state last applied.
     ignoring: Option<bool>,
+    /// True when the placard opens to Mochi's right (left half of monitor).
+    placard_right: bool,
+    /// Clickable rects (window-logical px) reported by `mochi.html` for active placards/menus.
+    hot_rects: Vec<(f64, f64, f64, f64)>,
 }
 
 pub struct Desktop {
@@ -261,6 +280,15 @@ pub struct DesktopInfo {
     mode: &'static str,
     /// He was on the desktop when the app last quit.
     on_desktop: bool,
+}
+
+/// True when Desktop Mochi is currently landed on the desktop outside the island.
+pub fn is_on_desktop(app: &AppHandle) -> bool {
+    app.try_state::<Arc<Desktop>>()
+        .is_some_and(|d| {
+            let i = d.inner.lock().unwrap();
+            i.shown && i.landed
+        })
 }
 
 pub fn window(app: &AppHandle) -> Option<WebviewWindow> {
@@ -312,7 +340,7 @@ fn create_window(app: &AppHandle, _mode: DesktopMode) -> Option<WebviewWindow> {
     let mut builder = WebviewWindowBuilder::new(app, LABEL, page_url(app))
         .additional_browser_args(crate::BROWSER_ARGS)
         .title("Mochi")
-        .inner_size(SIZE, SIZE)
+        .inner_size(HOST_W, HOST_H)
         // GTK won't size a non-resizable window below its natural size (see
         // island::apply_geometry). Windows would grow resize borders instead.
         .resizable(cfg!(target_os = "linux"))
@@ -433,12 +461,35 @@ fn from_island_client(app: &AppHandle, d: &Desktop, x: f64, y: f64) -> Option<(f
 
 // ── Window operations ─────────────────────────────────────────────────────────
 
+fn compute_placard_right(app: &AppHandle, d: &Desktop, pos: (f64, f64)) -> bool {
+    let center_x = pos.0 + SIZE / 2.0;
+    let ds = displays(app, d);
+    let target = ds
+        .iter()
+        .find(|disp| center_x >= disp.work.x && center_x < disp.work.x + disp.work.w)
+        .or_else(|| ds.first());
+    match target {
+        Some(disp) => logic::placard_side(center_x, disp.work.x, disp.work.w) == "right",
+        None => false,
+    }
+}
+
 fn place(app: &AppHandle, d: &Desktop, pos: (f64, f64)) {
-    d.inner.lock().unwrap().pos = pos;
+    let right = {
+        let mut i = d.inner.lock().unwrap();
+        i.pos = pos;
+        if i.landed {
+            i.placard_right = compute_placard_right(app, d, pos);
+        }
+        i.placard_right
+    };
     let Some(win) = window(app) else { return };
+    let scale = win.scale_factor().unwrap_or(1.0);
     match d.mode {
         DesktopMode::Poll | DesktopMode::Window => {
-            let _ = win.set_position(PhysicalPosition::new(pos.0.round() as i32, pos.1.round() as i32));
+            let wx = (pos.0 - anchor_x(right) * scale).round() as i32;
+            let wy = (pos.1 - PAD_Y * scale).round() as i32;
+            let _ = win.set_position(PhysicalPosition::new(wx, wy));
         }
         DesktopMode::Layer => {
             let _ = app.run_on_main_thread(move || platform::set_layer_margins(&win, pos.0, pos.1));
@@ -480,6 +531,7 @@ fn hide(app: &AppHandle, d: &Desktop) {
         let _ = win.hide();
     }
     let _ = app.emit_to(LABEL, "desktop-visible", false);
+    crate::flow::pill::refresh_visibility(app);
 }
 
 /// Re-derives the poll gate and what takes the mouse from the current state.
@@ -528,6 +580,24 @@ fn refresh(app: &AppHandle, d: &Desktop) {
         }
         DesktopMode::Off => {}
     }
+    let (landed, pos) = {
+        let i = d.inner.lock().unwrap();
+        (i.shown && i.landed, i.pos)
+    };
+    if landed {
+        let right = compute_placard_right(app, d, pos);
+        let changed = {
+            let mut i = d.inner.lock().unwrap();
+            let c = i.placard_right != right;
+            i.placard_right = right;
+            c
+        };
+        if changed {
+            place(app, d, pos);
+        }
+        let _ = app.emit_to(LABEL, "desktop-side", if right { "right" } else { "left" });
+    }
+    crate::flow::pill::refresh_visibility(app);
 }
 
 /// Moves him from where he is to `to`, then lands him. False when another
@@ -666,8 +736,16 @@ fn spawn_poll(app: AppHandle, d: Arc<Desktop>) {
 
             let Ok(origin) = win.outer_position() else { continue };
             let scale = win.scale_factor().unwrap_or(1.0);
-            let local = ((cx - origin.x as f64) / scale, (cy - origin.y as f64) / scale);
-            let accept = logic::is_over_body(local, SIZE);
+            let local_win = ((cx - origin.x as f64) / scale, (cy - origin.y as f64) / scale);
+            let (accept, local_mochi) = {
+                let i = d.inner.lock().unwrap();
+                let ax = anchor_x(i.placard_right);
+                let lm = (local_win.0 - ax, local_win.1 - PAD_Y);
+                let hit_hot = i.hot_rects.iter().any(|&(rx, ry, rw, rh)| {
+                    local_win.0 >= rx && local_win.0 <= rx + rw && local_win.1 >= ry && local_win.1 <= ry + rh
+                });
+                (logic::is_over_body(lm, SIZE) || hit_hot, lm)
+            };
             {
                 let mut i = d.inner.lock().unwrap();
                 if i.ignoring != Some(!accept) {
@@ -675,9 +753,9 @@ fn spawn_poll(app: AppHandle, d: Arc<Desktop>) {
                     platform::set_click_through(&win, !accept);
                 }
             }
-            if (local.0 - last.0).abs() >= 1.0 || (local.1 - last.1).abs() >= 1.0 {
-                last = local;
-                let _ = win.emit("desktop-cursor", Cursor { x: local.0, y: local.1 });
+            if (local_mochi.0 - last.0).abs() >= 1.0 || (local_mochi.1 - last.1).abs() >= 1.0 {
+                last = local_mochi;
+                let _ = win.emit("desktop-cursor", Cursor { x: local_mochi.0, y: local_mochi.1 });
             }
         }
     });
@@ -885,6 +963,16 @@ pub async fn desktop_mochi_fly_home(app: AppHandle, forget: bool) -> bool {
 
 /// The page dozed off (or woke up). Asleep, nothing polls.
 #[tauri::command]
+pub fn desktop_mochi_hot(desktop: State<Arc<Desktop>>, rects: Vec<(f64, f64, f64, f64)>) {
+    desktop.inner.lock().unwrap().hot_rects = rects;
+}
+
+#[tauri::command]
+pub fn desktop_mochi_open_bell(app: AppHandle) {
+    let _ = app.emit_to(island::WINDOW_LABEL, "desktop-open-bell", ());
+}
+
+#[tauri::command]
 pub fn desktop_mochi_set_asleep(app: AppHandle, desktop: State<Arc<Desktop>>, asleep: bool) {
     let changed = {
         let mut i = desktop.inner.lock().unwrap();
@@ -915,6 +1003,13 @@ mod tests {
         let diag = r / 2f64.sqrt() - 0.5;
         assert!(super::logic::is_over_body((60.0 + diag, 60.0 + diag), s), "diagonal inside must hit");
         assert!(super::logic::is_over_body((60.0 - diag, 60.0 + diag), s), "every quadrant");
+    }
+
+    #[test]
+    fn placard_side_flips_inward() {
+        assert_eq!(super::logic::placard_side(200.0, 0.0, 1920.0), "right");
+        assert_eq!(super::logic::placard_side(1600.0, 0.0, 1920.0), "left");
+        assert_eq!(super::logic::placard_side(2500.0, 1920.0, 1920.0), "right");
     }
 
     #[test]

@@ -183,6 +183,50 @@ pub fn capture_screen_png_bytes() -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
+/// Captures the virtual screen downscaled to at most `max_width` pixels wide and encodes as PNG
+/// so vision LLM requests stay fast and within payload limits without extra image dependencies.
+pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let (rx, ry, rw, rh) = win_impl::virtual_screen_rect();
+        if rw <= 1 || rh <= 1 {
+            return None;
+        }
+        let rgba = win_impl::capture_rgba(rx, ry, rw, rh).ok()?;
+        let sw = rw as u32;
+        let sh = rh as u32;
+        let (dw, dh, out) = downscale_rgba_nearest(sw, sh, &rgba, max_width.max(320));
+        let png = encode_png_rgba(dw, dh, &out);
+        Some((dw, dh, png))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = max_width;
+        None
+    }
+}
+
+pub fn downscale_rgba_nearest(sw: u32, sh: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
+    if sw <= max_width || sw == 0 || sh == 0 {
+        return (sw, sh, rgba.to_vec());
+    }
+    let dw = max_width;
+    let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
+    let mut out = vec![0u8; (dw * dh * 4) as usize];
+    for y in 0..dh {
+        let sy = ((y as u64 * sh as u64) / dh as u64).min((sh - 1) as u64) as usize;
+        for x in 0..dw {
+            let sx = ((x as u64 * sw as u64) / dw as u64).min((sw - 1) as u64) as usize;
+            let src_idx = (sy * sw as usize + sx) * 4;
+            let dst_idx = (y as usize * dw as usize + x as usize) * 4;
+            if src_idx + 4 <= rgba.len() {
+                out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+            }
+        }
+    }
+    (dw, dh, out)
+}
+
 fn take_capture(
     cfg: &CaptureSettings,
     region: Option<(i32, i32, i32, i32)>,

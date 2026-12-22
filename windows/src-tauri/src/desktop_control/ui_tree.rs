@@ -13,6 +13,7 @@ pub struct UiNode {
     pub center_x: i32,
     pub center_y: i32,
     pub enabled: bool,
+    pub is_password: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -54,7 +55,7 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
-    const MAX_NODES: usize = 70;
+    const MAX_NODES: usize = 120;
 
     fn control_label(id: i32) -> Option<&'static str> {
         if id == UIA_ButtonControlTypeId.0 {
@@ -120,7 +121,7 @@ mod win_impl {
         }
         while let Some(el) = queue.pop_front() {
             visited += 1;
-            if visited > 350 || nodes.len() >= MAX_NODES {
+            if visited > 1200 || nodes.len() >= MAX_NODES {
                 break;
             }
             if let Ok(next_sib) = unsafe { walker.GetNextSiblingElement(&el) } {
@@ -147,6 +148,7 @@ mod win_impl {
                 continue;
             }
             let enabled = unsafe { el.CurrentIsEnabled() }.map(|b| b.as_bool()).unwrap_or(true);
+            let is_password = unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false);
             nodes.push(UiNode {
                 name: name.trim().chars().take(80).collect(),
                 control_type: kind.into(),
@@ -154,6 +156,7 @@ mod win_impl {
                 center_x: rect.left + w / 2,
                 center_y: rect.top + h / 2,
                 enabled,
+                is_password,
             });
         }
         let _ = TreeScope_Subtree;

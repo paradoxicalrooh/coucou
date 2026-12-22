@@ -210,6 +210,35 @@ export function shortCount(n: number): string {
 
 const uiModelCache = new Map<string, ModelInfo[]>();
 
+/** Clears cached provider model lists after saving or removing an API key. */
+export function invalidateModelCache(providerId?: string): void {
+  if (providerId) {
+    uiModelCache.delete(providerId);
+  } else {
+    uiModelCache.clear();
+  }
+}
+
+/** Single-role active model badge shown at the top of each settings card. */
+export function activeRoleBadge(
+  roleLabel: string,
+  providerName: string,
+  modelId: string,
+  note?: string,
+  tone: "ok" | "warn" | "neutral" = "ok",
+): HTMLElement {
+  const color = tone === "ok" ? "#34d399" : tone === "warn" ? "#f7b32b" : "var(--dim)";
+  return h("div", {
+    style: "display:flex;flex-wrap:wrap;align-items:baseline;justify-content:space-between;gap:8px;padding:8px 10px;border-radius:10px;border:1px solid var(--hairline);background:rgba(255,255,255,.03);font-size:11.5px;line-height:1.45",
+  },
+    h("span", { style: "font-weight:600;color:var(--ink-2);flex-shrink:0", text: roleLabel }),
+    h("span", {
+      style: `color:${color};font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;text-align:right`,
+      text: note ? `${providerName} / ${modelId} · ${note}` : `${providerName} / ${modelId}`,
+    }),
+  );
+}
+
 /** Distinct active-model summary banner showing Chat, Voice, and Computer & MCP roles. */
 export function modelRolesBanner(settings: Settings): HTMLElement {
   const chatProvider = providerDef(settings.chatProvider ?? "anthropic");
@@ -269,6 +298,16 @@ export function searchableModelField(
   });
   browseBtn.style.padding = "5px 10px";
   browseBtn.style.fontSize = "12px";
+
+  const refreshBtn = button("↻", () => {
+    open = true;
+    dropdown.style.display = "flex";
+    void ensureModels(true);
+  });
+  refreshBtn.title = t("Refresh");
+  refreshBtn.setAttribute("aria-label", t("Refresh"));
+  refreshBtn.style.padding = "5px 8px";
+  refreshBtn.style.fontSize = "12px";
 
   const dropdown = h("div", {
     style: "display:none;flex-direction:column;gap:2px;max-height:175px;overflow-y:auto;border:1px solid var(--hairline);border-radius:10px;padding:4px;background:var(--card, #18181b)",
@@ -350,7 +389,7 @@ export function searchableModelField(
   });
 
   return h("div", { style: `display:flex;flex-direction:column;gap:4px;width:${widthPx}px` },
-    h("div", { style: "display:flex;gap:6px;align-items:center" }, input, browseBtn),
+    h("div", { style: "display:flex;gap:6px;align-items:center" }, input, browseBtn, refreshBtn),
     dropdown,
   );
 }

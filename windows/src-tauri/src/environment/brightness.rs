@@ -1,11 +1,27 @@
 //! Screen brightness reader & setter: DDC/CI physical monitors first,
 //! falling back to WMI `WmiMonitorBrightness` for internal laptop displays.
+//!
+//! Uses a coalescing background worker so dragging the brightness slider never
+//! blocks the Tauri UI thread or spawns a PowerShell storm.
+
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+
+#[cfg(target_os = "windows")]
+static PENDING_PERCENT: AtomicI32 = AtomicI32::new(-1);
+#[cfg(target_os = "windows")]
+static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 #[tauri::command]
-pub fn get_brightness() -> Option<u32> {
+pub async fn get_brightness() -> Option<u32> {
     #[cfg(target_os = "windows")]
     {
-        win_impl::get_ddc_brightness().or_else(win_impl::get_wmi_brightness)
+        tauri::async_runtime::spawn_blocking(|| {
+            win_impl::get_ddc_brightness().or_else(win_impl::get_wmi_brightness)
+        })
+        .await
+        .ok()
+        .flatten()
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -18,7 +34,36 @@ pub fn set_brightness(percent: u32) -> bool {
     let clamped = percent.clamp(0, 100);
     #[cfg(target_os = "windows")]
     {
-        win_impl::set_ddc_brightness(clamped) || win_impl::set_wmi_brightness(clamped)
+        PENDING_PERCENT.store(clamped as i32, Ordering::SeqCst);
+        if WORKER_RUNNING
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            std::thread::Builder::new()
+                .name("coucou-brightness".into())
+                .spawn(|| {
+                    loop {
+                        let val = PENDING_PERCENT.swap(-1, Ordering::SeqCst);
+                        if val < 0 {
+                            WORKER_RUNNING.store(false, Ordering::SeqCst);
+                            // Re-check once in case a write raced with resetting the flag.
+                            if PENDING_PERCENT.load(Ordering::SeqCst) >= 0
+                                && WORKER_RUNNING
+                                    .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                                    .is_ok()
+                            {
+                                continue;
+                            }
+                            break;
+                        }
+                        let target = val as u32;
+                        let _ = win_impl::set_ddc_brightness(target)
+                            || win_impl::set_wmi_brightness(target);
+                    }
+                })
+                .ok();
+        }
+        true
     }
     #[cfg(not(target_os = "windows"))]
     {

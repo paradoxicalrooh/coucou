@@ -190,6 +190,7 @@ struct SttConfig {
     backend: SttBackend,
     cloud_model: String,
     custom_url: String,
+    language: String,
 }
 
 fn stt_config() -> &'static Mutex<SttConfig> {
@@ -199,6 +200,7 @@ fn stt_config() -> &'static Mutex<SttConfig> {
             backend: SttBackend::Parakeet,
             cloud_model: "gpt-4o-mini-transcribe".into(),
             custom_url: String::new(),
+            language: "auto".into(),
         })
     })
 }
@@ -212,6 +214,22 @@ pub fn configure_stt(backend: &str, cloud_model: &str, custom_url: &str) {
     cfg.custom_url = custom_url.trim().to_string();
     drop(cfg);
     if changed {
+        unload();
+    }
+}
+
+pub fn configure_stt_language(lang: &str) {
+    let norm = match lang.trim().to_ascii_lowercase().as_str() {
+        "en" | "en_in" | "en-in" | "en-us" | "english" => "en",
+        "hi" | "hi-in" | "hindi" => "hi",
+        _ => "auto",
+    }
+    .to_string();
+    let mut cfg = stt_config().lock().unwrap();
+    let changed = cfg.language != norm;
+    cfg.language = norm;
+    drop(cfg);
+    if changed && active_backend().is_local() && !matches!(active_backend(), SttBackend::Parakeet) {
         unload();
     }
 }
@@ -568,10 +586,11 @@ pub fn recognizer() -> Option<Arc<OfflineRecognizer>> {
             "Parakeet"
         }
         SttBackend::WhisperBase => {
+            let lang = stt_config().lock().unwrap().language.clone();
             config.model_config.whisper = OfflineWhisperModelConfig {
                 encoder: Some(WHISPER_BASE.path("base-encoder.int8.onnx")),
                 decoder: Some(WHISPER_BASE.path("base-decoder.int8.onnx")),
-                language: Some(String::new()),
+                language: Some(if lang == "auto" { String::new() } else { lang }),
                 task: Some("transcribe".into()),
                 ..Default::default()
             };
@@ -580,10 +599,11 @@ pub fn recognizer() -> Option<Arc<OfflineRecognizer>> {
             "Whisper Base"
         }
         SttBackend::WhisperSmall => {
+            let lang = stt_config().lock().unwrap().language.clone();
             config.model_config.whisper = OfflineWhisperModelConfig {
                 encoder: Some(WHISPER_SMALL.path("small-encoder.int8.onnx")),
                 decoder: Some(WHISPER_SMALL.path("small-decoder.int8.onnx")),
-                language: Some(String::new()),
+                language: Some(if lang == "auto" { String::new() } else { lang }),
                 task: Some("transcribe".into()),
                 ..Default::default()
             };

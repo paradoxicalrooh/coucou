@@ -497,6 +497,8 @@ export const Bridge = {
   desktopFlyHome: (forget: boolean) => call<boolean>("desktop_mochi_fly_home", { forget }),
   /** Asleep, the cursor poll stops. */
   desktopSetAsleep: (asleep: boolean) => call<void>("desktop_mochi_set_asleep", { asleep }),
+  desktopHot: (rects: [number, number, number, number][]) => call<void>("desktop_mochi_hot", { rects }),
+  desktopOpenBell: () => call<void>("desktop_mochi_open_bell"),
 
   // ── Spotify (src-tauri/src/spotify.rs) ────────────────────────────────────
   /** Reads the player again (the card came on screen) and reports it. */

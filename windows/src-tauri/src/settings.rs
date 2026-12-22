@@ -161,6 +161,8 @@ pub struct Settings {
     pub control_model: String,
     /// Settings → Computer Control: gated DeskDive-style UI Automation, capture, and input control.
     pub desktop_control: DesktopControlSettings,
+    /// First-run setup walkthrough completion flag (false shows Setup Wizard on Hub launch).
+    pub onboarding_completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -414,6 +416,7 @@ impl Default for Settings {
             control_provider: String::new(),
             control_model: String::new(),
             desktop_control: DesktopControlSettings::default(),
+            onboarding_completed: false,
         }
     }
 }
@@ -779,7 +782,8 @@ mod tests {
     "mode": "strict",
     "excludeCoucouWindows": false,
     "maxSteps": 8
-  }
+  },
+  "onboardingCompleted": true
 }"##;
 
     fn custom() -> Value {
@@ -1332,6 +1336,7 @@ mod tests {
                 "controlProvider",
                 "controlModel",
                 "desktopControl",
+                "onboardingCompleted",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

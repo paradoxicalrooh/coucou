@@ -196,13 +196,27 @@ export function buildBellView(actions: ViewActions): ViewHost {
   const focusRightCol = h("div", { class: "focus-right" }, taskInput, taskList);
   const focusPane = h("div", { class: "bell-pane focus-pane" }, focusTopBar, h("div", { class: "focus-cols" }, focusLeftCol, focusRightCol));
 
-  // ── 3. System pane (Volume & Brightness PillSliders + Bluetooth) ──
+  // ── 3. System pane (throttled Volume & Brightness PillSliders + Bluetooth) ──
+  let volTimer: number | null = null;
+  let pendingVol = 50;
   const volSlider = pillSlider(ICONS.volume2, 50, t("Volume"), (v) => {
-    void Bridge.setSystemVolume(v);
+    pendingVol = v;
+    if (volTimer !== null) return;
+    volTimer = window.setTimeout(() => {
+      volTimer = null;
+      void Bridge.setSystemVolume(pendingVol);
+    }, 120);
   });
+  let brightTimer: number | null = null;
+  let pendingBright = 70;
   const brightSlider = pillSlider(ICONS.sun, 70, t("Brightness"), (v) => {
     State.brightnessPercent = v;
-    void Bridge.setBrightness(v);
+    pendingBright = v;
+    if (brightTimer !== null) return;
+    brightTimer = window.setTimeout(() => {
+      brightTimer = null;
+      void Bridge.setBrightness(pendingBright);
+    }, 120);
   });
   const btList = h("div", { class: "sys-bt-list" });
   const sysPane = h(
@@ -232,6 +246,12 @@ export function buildBellView(actions: ViewActions): ViewHost {
     actions.blip();
     for (const k of Object.keys(subBtns) as BellSubTab[]) {
       subBtns[k].classList.toggle("on", k === next);
+    }
+    if (next === "weather" && State.settings.weather.enabled && !State.weatherInfo) {
+      void Bridge.weatherFetch(true).then((res) => {
+        if (res) State.weatherInfo = res;
+        renderWeather();
+      });
     }
     renderActivePane();
   }
@@ -429,13 +449,19 @@ export function buildBellView(actions: ViewActions): ViewHost {
     }
     const w = State.weatherInfo;
     if (!w) {
+      const configuredCity = (State.settings.weather.city ?? "").trim();
+      const subText = configuredCity
+        ? t("Fetching weather for {0}…", { 0: configuredCity })
+        : State.settings.weather.autoLocate
+          ? t("Auto-locating city… click refresh to retry.")
+          : t("Set a city in Settings → Weather or refresh below.");
       weatherCard.append(
         h(
           "div",
           { class: "tool-empty" },
           h("div", { class: "tool-empty-icon" }, svg(ICONS.sun, 24, { stroke: 1.8 })),
-          h("div", { class: "tool-empty-title", text: t("No weather data yet") }),
-          h("div", { class: "tool-empty-sub", text: t("Set a city in Settings → Weather or refresh below.") }),
+          h("div", { class: "tool-empty-title", text: configuredCity || t("No weather data yet") }),
+          h("div", { class: "tool-empty-sub", text: subText }),
           h("button", {
             class: "round-btn",
             title: tl("Refresh weather"),
