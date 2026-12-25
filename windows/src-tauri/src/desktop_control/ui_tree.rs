@@ -2,11 +2,14 @@
 //! Returns interactive control names, types, and screen center coordinates so
 //! multimodal models can click reliably without guessing coordinates blindly.
 
+use std::sync::{LazyLock, Mutex};
+
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiNode {
+    pub id: String,
     pub name: String,
     pub control_type: String,
     pub automation_id: String,
@@ -22,21 +25,77 @@ pub struct UiSnapshot {
     pub window_title: String,
     pub elevated: bool,
     pub nodes: Vec<UiNode>,
+    #[serde(skip)]
+    pub window_hwnd: isize,
+}
+
+static LAST_SNAPSHOT: LazyLock<Mutex<Option<UiSnapshot>>> = LazyLock::new(|| Mutex::new(None));
+
+impl UiSnapshot {
+    /// Compact text listing (`e1 [Button] "New tab"`) for low-token model inspection.
+    pub fn compact_elements(&self, max_items: usize) -> String {
+        let mut lines = Vec::new();
+        for node in self.nodes.iter().take(max_items) {
+            let label = if node.name.trim().is_empty() {
+                node.automation_id.as_str()
+            } else {
+                node.name.as_str()
+            };
+            let disabled = if node.enabled { "" } else { " (disabled)" };
+            lines.push(format!("{} [{}] \"{}\"{}", node.id, node.control_type, label, disabled));
+        }
+        lines.join("\n")
+    }
+}
+
+/// Resolves an element ID (`"e1"`, `"e2"`, …) from the most recent `inspect` snapshot.
+/// Fails cleanly if the foreground window changed since `inspect` was called.
+pub fn resolve_element_id(raw_id: &str) -> Result<UiNode, String> {
+    let id = raw_id.trim();
+    if id.is_empty() {
+        return Err("failed: Empty element id. Call inspect first.".into());
+    }
+    let guard = LAST_SNAPSHOT.lock().unwrap();
+    let Some(snap) = guard.as_ref() else {
+        return Err("failed: No inspect snapshot available yet. Call inspect first.".into());
+    };
+    let cur_hwnd = super::guard::capture_foreground_hwnd();
+    if snap.window_hwnd != 0 && cur_hwnd != 0 && snap.window_hwnd != cur_hwnd {
+        return Err(
+            "failed: Foreground window changed since last inspect — call inspect again before clicking by id."
+                .into(),
+        );
+    }
+    snap.nodes
+        .iter()
+        .find(|n| n.id.eq_ignore_ascii_case(id))
+        .cloned()
+        .ok_or_else(|| format!("failed: Unknown element id \"{id}\" — call inspect to see current element IDs."))
+}
+
+#[cfg(test)]
+pub fn store_snapshot_for_test(snap: UiSnapshot) {
+    *LAST_SNAPSHOT.lock().unwrap() = Some(snap);
 }
 
 pub fn read_foreground_tree() -> UiSnapshot {
-    #[cfg(windows)]
-    {
-        win_impl::snapshot()
-    }
-    #[cfg(not(windows))]
-    {
-        UiSnapshot {
-            window_title: String::new(),
-            elevated: false,
-            nodes: Vec::new(),
+    let snap = {
+        #[cfg(windows)]
+        {
+            win_impl::snapshot()
         }
-    }
+        #[cfg(not(windows))]
+        {
+            UiSnapshot {
+                window_title: String::new(),
+                elevated: false,
+                nodes: Vec::new(),
+                window_hwnd: 0,
+            }
+        }
+    };
+    *LAST_SNAPSHOT.lock().unwrap() = Some(snap.clone());
+    snap
 }
 
 #[cfg(windows)]
@@ -87,9 +146,10 @@ mod win_impl {
         let mut title_buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, &mut title_buf) }.max(0) as usize;
         let window_title = String::from_utf16_lossy(&title_buf[..len]);
+        let window_hwnd = hwnd.0 as isize;
         let mut nodes = Vec::new();
         if hwnd.0.is_null() {
-            return UiSnapshot { window_title, elevated, nodes };
+            return UiSnapshot { window_title, elevated, nodes, window_hwnd };
         }
 
         let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
@@ -104,13 +164,13 @@ mod win_impl {
         let _com = ComDrop(com_ok);
 
         let Ok(uia) = (unsafe { CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }) else {
-            return UiSnapshot { window_title, elevated, nodes };
+            return UiSnapshot { window_title, elevated, nodes, window_hwnd };
         };
         let Ok(root) = (unsafe { uia.ElementFromHandle(hwnd) }) else {
-            return UiSnapshot { window_title, elevated, nodes };
+            return UiSnapshot { window_title, elevated, nodes, window_hwnd };
         };
         let Ok(walker) = (unsafe { uia.ControlViewWalker() }) else {
-            return UiSnapshot { window_title, elevated, nodes };
+            return UiSnapshot { window_title, elevated, nodes, window_hwnd };
         };
 
         // BFS traversal capped for sub-50 ms responsiveness.
@@ -149,7 +209,9 @@ mod win_impl {
             }
             let enabled = unsafe { el.CurrentIsEnabled() }.map(|b| b.as_bool()).unwrap_or(true);
             let is_password = unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false);
+            let next_id = format!("e{}", nodes.len() + 1);
             nodes.push(UiNode {
+                id: next_id,
                 name: name.trim().chars().take(80).collect(),
                 control_type: kind.into(),
                 automation_id: auto_id.trim().chars().take(64).collect(),
@@ -160,6 +222,49 @@ mod win_impl {
             });
         }
         let _ = TreeScope_Subtree;
-        UiSnapshot { window_title, elevated, nodes }
+        UiSnapshot { window_title, elevated, nodes, window_hwnd }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn element_id_snapshot_formats_and_resolves_case_insensitively() {
+        store_snapshot_for_test(UiSnapshot {
+            window_title: "Edge".into(),
+            elevated: false,
+            window_hwnd: 0,
+            nodes: vec![
+                UiNode {
+                    id: "e1".into(),
+                    name: "New tab".into(),
+                    control_type: "Button".into(),
+                    automation_id: "newtab".into(),
+                    center_x: 120,
+                    center_y: 20,
+                    enabled: true,
+                    is_password: false,
+                },
+                UiNode {
+                    id: "e2".into(),
+                    name: "Delete".into(),
+                    control_type: "Button".into(),
+                    automation_id: "".into(),
+                    center_x: 300,
+                    center_y: 400,
+                    enabled: false,
+                    is_password: false,
+                },
+            ],
+        });
+        let found = resolve_element_id("E1").unwrap();
+        assert_eq!(found.name, "New tab");
+        assert_eq!((found.center_x, found.center_y), (120, 20));
+        assert!(resolve_element_id("e99").unwrap_err().contains("Unknown element id"));
+        let compact = LAST_SNAPSHOT.lock().unwrap().as_ref().unwrap().compact_elements(10);
+        assert!(compact.contains("e1 [Button] \"New tab\""), "{compact}");
+        assert!(compact.contains("e2 [Button] \"Delete\" (disabled)"), "{compact}");
     }
 }

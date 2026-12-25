@@ -12,21 +12,23 @@ static PENDING_PERCENT: AtomicI32 = AtomicI32::new(-1);
 #[cfg(target_os = "windows")]
 static WORKER_RUNNING: AtomicBool = AtomicBool::new(false);
 
-#[tauri::command]
-pub async fn get_brightness() -> Option<u32> {
+pub fn read_sync() -> Option<u32> {
     #[cfg(target_os = "windows")]
     {
-        tauri::async_runtime::spawn_blocking(|| {
-            win_impl::get_ddc_brightness().or_else(win_impl::get_wmi_brightness)
-        })
-        .await
-        .ok()
-        .flatten()
+        win_impl::get_ddc_brightness().or_else(win_impl::get_wmi_brightness)
     }
     #[cfg(not(target_os = "windows"))]
     {
         None
     }
+}
+
+#[tauri::command]
+pub async fn get_brightness() -> Option<u32> {
+    tauri::async_runtime::spawn_blocking(read_sync)
+        .await
+        .ok()
+        .flatten()
 }
 
 #[tauri::command]

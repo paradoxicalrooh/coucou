@@ -206,6 +206,152 @@ pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<
     }
 }
 
+/// Captures the virtual screen downscaled to at most `max_edge` pixels wide, encoded as
+/// JPEG (via Windows WIC, zero extra crates), and iteratively resized if base64 exceeds
+/// `max_b64_bytes` (e.g. 256 KB like DeskDive) for fast realtime Live WebSocket streaming.
+pub fn capture_screen_realtime_jpeg_base64(max_edge: u32, max_b64_bytes: usize) -> Option<(&'static str, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        let (rx, ry, rw, rh) = win_impl::virtual_screen_rect();
+        if rw <= 1 || rh <= 1 {
+            return None;
+        }
+        let rgba = win_impl::capture_rgba(rx, ry, rw, rh).ok()?;
+        let mut cur_w = rw as u32;
+        let mut cur_h = rh as u32;
+        let (nw, nh, mut buf) = downscale_rgba_nearest(cur_w, cur_h, &rgba, max_edge.max(320));
+        cur_w = nw;
+        cur_h = nh;
+        for _ in 0..4 {
+            if let Ok(jpg) = encode_jpeg_rgba(cur_w, cur_h, &buf, 0.80) {
+                let b64_len = jpg.len().div_ceil(3) * 4;
+                if b64_len <= max_b64_bytes || cur_w <= 480 {
+                    return Some(("image/jpeg", crate::claude::base64_for(&jpg)));
+                }
+                let next_w = ((cur_w * 3) / 4).max(320);
+                let (nw2, nh2, buf2) = downscale_rgba_nearest(cur_w, cur_h, &buf, next_w);
+                cur_w = nw2;
+                cur_h = nh2;
+                buf = buf2;
+            } else {
+                break;
+            }
+        }
+        let png = encode_png_rgba(cur_w, cur_h, &buf);
+        Some(("image/png", crate::claude::base64_for(&png)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (max_edge, max_b64_bytes);
+        None
+    }
+}
+
+/// Encodes an RGBA8 top-down buffer as JPEG using Windows built-in WIC (zero new crates).
+#[cfg(target_os = "windows")]
+pub fn encode_jpeg_rgba(width: u32, height: u32, rgba: &[u8], quality: f32) -> Result<Vec<u8>, String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Graphics::Imaging::{
+        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
+        IWICImagingFactory, WICBitmapEncoderNoCache,
+    };
+    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, StructuredStorage::GetHGlobalFromStream,
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_R4};
+
+    if width == 0 || height == 0 || rgba.len() < (width as usize) * (height as usize) * 4 {
+        return Err("Invalid RGBA buffer for JPEG encode.".into());
+    }
+
+    // Pack RGBA8 -> 24bpp BGR (no alpha) with 4-byte aligned stride.
+    let stride = ((width as usize * 3) + 3) & !3;
+    let mut bgr = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        let src_row = y * width as usize * 4;
+        let dst_row = y * stride;
+        for x in 0..width as usize {
+            let s = src_row + x * 4;
+            let d = dst_row + x * 3;
+            bgr[d] = rgba[s + 2];     // B
+            bgr[d + 1] = rgba[s + 1]; // G
+            bgr[d + 2] = rgba[s];     // R
+        }
+    }
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let factory: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("WIC factory: {e}"))?;
+        let stream = CreateStreamOnHGlobal(Default::default(), true)
+            .map_err(|e| format!("CreateStreamOnHGlobal: {e}"))?;
+        let encoder = factory
+            .CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())
+            .map_err(|e| format!("CreateEncoder: {e}"))?;
+        encoder
+            .Initialize(&stream, WICBitmapEncoderNoCache)
+            .map_err(|e| format!("encoder.Initialize: {e}"))?;
+        let mut frame = None;
+        let mut props = None;
+        encoder
+            .CreateNewFrame(&mut frame, &mut props)
+            .map_err(|e| format!("CreateNewFrame: {e}"))?;
+        let frame = frame.ok_or_else(|| "WIC returned null frame".to_string())?;
+        if let Some(bag) = props.as_ref() {
+            let key: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let pb = PROPBAG2 {
+                pstrName: windows::core::PWSTR(key.as_ptr() as *mut u16),
+                ..Default::default()
+            };
+            let q = quality.clamp(0.2, 0.98);
+            let var = VARIANT {
+                Anonymous: VARIANT_0 {
+                    Anonymous: std::mem::ManuallyDrop::new(VARIANT_0_0 {
+                        vt: VT_R4,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: VARIANT_0_0_0 { fltVal: q },
+                    }),
+                },
+            };
+            let _ = bag.Write(1, &pb, &var);
+            let _ = PCWSTR::null();
+        }
+        frame
+            .Initialize(props.as_ref())
+            .map_err(|e| format!("frame.Initialize: {e}"))?;
+        frame
+            .SetSize(width, height)
+            .map_err(|e| format!("frame.SetSize: {e}"))?;
+        let mut pf = GUID_WICPixelFormat24bppBGR;
+        frame
+            .SetPixelFormat(&mut pf)
+            .map_err(|e| format!("frame.SetPixelFormat: {e}"))?;
+        frame
+            .WritePixels(height, stride as u32, &bgr)
+            .map_err(|e| format!("frame.WritePixels: {e}"))?;
+        frame.Commit().map_err(|e| format!("frame.Commit: {e}"))?;
+        encoder.Commit().map_err(|e| format!("encoder.Commit: {e}"))?;
+
+        let hmem = GetHGlobalFromStream(&stream)
+            .map_err(|e| format!("GetHGlobalFromStream: {e}"))?;
+        let len = GlobalSize(hmem);
+        let ptr = GlobalLock(hmem);
+        if ptr.is_null() || len == 0 {
+            return Err("Empty JPEG output stream.".into());
+        }
+        let slice = std::slice::from_raw_parts(ptr as *const u8, len);
+        let out = slice.to_vec();
+        let _ = GlobalUnlock(hmem);
+        Ok(out)
+    }
+}
+
 pub fn downscale_rgba_nearest(sw: u32, sh: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
     if sw <= max_width || sw == 0 || sh == 0 {
         return (sw, sh, rgba.to_vec());

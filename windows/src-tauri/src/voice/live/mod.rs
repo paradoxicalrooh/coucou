@@ -17,7 +17,7 @@ pub mod openai_realtime;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
@@ -113,6 +113,47 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     s.chars().skip(count - max_chars).collect()
 }
 
+/// Safe compact tool-argument log line (masks typed text content to length only).
+fn summarize_tool_args(name: &str, args: &Value) -> String {
+    match name {
+        "click" => {
+            if let Some(id) = args["id"].as_str().or_else(|| args["element_id"].as_str()) {
+                format!("(id={id})")
+            } else if let Some(pt) = args.get("point") {
+                format!("(point={pt})")
+            } else {
+                String::new()
+            }
+        }
+        "type" => format!("(text_len={})", args["text"].as_str().unwrap_or("").chars().count()),
+        "key" => {
+            let list: Vec<&str> = args["chord"]
+                .as_array()
+                .or_else(|| args["keys"].as_array())
+                .map(|a| a.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            format!("(chord={list:?})")
+        }
+        "scroll" => format!("(delta={})", args["delta"].as_i64().unwrap_or(0)),
+        "desktop_action" => {
+            let kind = args["kind"].as_str().unwrap_or("");
+            if let Some(keys) = args["keys"].as_array() {
+                let list: Vec<&str> = keys.iter().filter_map(Value::as_str).collect();
+                format!("(kind={kind}, keys={list:?})")
+            } else if let Some(txt) = args["text"].as_str() {
+                format!("(kind={kind}, text_len={})", txt.chars().count())
+            } else if let Some(pt) = args.get("point") {
+                format!("(kind={kind}, point={pt})")
+            } else {
+                format!("(kind={kind})")
+            }
+        }
+        "open_app" => format!("(name={})", args["name"].as_str().unwrap_or("")),
+        "music" => format!("(action={})", args["action"].as_str().unwrap_or("")),
+        _ => String::new(),
+    }
+}
+
 /// Cheap frame digest to avoid re-uploading identical static screens.
 fn frame_digest(b64: &str) -> u64 {
     use std::hash::{Hash, Hasher};
@@ -165,7 +206,7 @@ pub fn base64_decode(input: &str) -> Vec<u8> {
     out
 }
 
-fn live_tools(include_desktop_visual: bool) -> Vec<Value> {
+fn live_tools(include_desktop_visual: bool, delegate_model_label: Option<&str>) -> Vec<Value> {
     let mut tools = vec![
         json!({
             "name": "pills",
@@ -201,53 +242,96 @@ fn live_tools(include_desktop_visual: bool) -> Vec<Value> {
                 "required": ["name"]
             }
         }),
+        json!({
+            "name": "pc_status",
+            "description": "Read current PC vitals and health alerts: CPU %, RAM %, free disk space, battery %, top 3 RAM apps, and temp size.",
+            "parameters": { "type": "object", "properties": {} }
+        }),
     ];
     if include_desktop_visual {
         tools.push(json!({
-            "name": "desktop_ui_tree",
-            "description": "Read active window UI controls and coordinates.",
+            "name": "inspect",
+            "description": "Read the active window's interactive UI Automation element IDs (e1, e2, ...) and capture a fresh screenshot. Call before clicking an unseen control or after an unverified action.",
             "parameters": { "type": "object", "properties": {} }
         }));
         tools.push(json!({
-            "name": "desktop_inspect",
-            "description": "Inspect the active window controls and capture a fresh screenshot before acting or verifying.",
-            "parameters": { "type": "object", "properties": {} }
-        }));
-        tools.push(json!({
-            "name": "desktop_action",
-            "description": "Perform a guarded mouse/keyboard action on desktop. Prefer normalized point {x,y} in [0,1] from top-left (0,0) to bottom-right (1,1).",
+            "name": "click",
+            "description": "Click a UI element. Prefer `id` from the latest `inspect` (e.g. \"e1\"). Only pass normalized `point` {x,y} in [0,1] (NEVER pixels or [0,1000]) when no element ID matches.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "kind": { "type": "string", "enum": ["click", "double_click", "right_click", "drag", "type", "hotkey", "scroll", "focus"] },
+                    "id": { "type": "string", "description": "Element ID from the latest inspect output (e.g. \"e1\")." },
                     "point": {
                         "type": "object",
+                        "description": "Fallback normalized coordinates in [0,1] on each axis (never pixels).",
                         "properties": {
                             "x": { "type": "number" },
                             "y": { "type": "number" }
                         },
                         "required": ["x", "y"]
                     },
-                    "to": {
-                        "type": "object",
-                        "properties": {
-                            "x": { "type": "number" },
-                            "y": { "type": "number" }
-                        },
-                        "required": ["x", "y"]
-                    },
-                    "x": { "type": "integer" },
-                    "y": { "type": "integer" },
-                    "text": { "type": "string" },
-                    "keys": { "type": "array", "items": { "type": "string" } },
-                    "delta": { "type": "integer" },
-                    "target_label": { "type": "string" }
-                },
-                "required": ["kind"]
+                    "button": { "type": "string", "enum": ["left", "right"] },
+                    "count": { "type": "integer", "description": "1 for single click, 2 for double click." },
+                    "label": { "type": "string", "description": "Short label of the target control for safety checks." }
+                }
             }
         }));
+        tools.push(json!({
+            "name": "type",
+            "description": "Type text into the currently focused control.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "text": { "type": "string" }
+                },
+                "required": ["text"]
+            }
+        }));
+        tools.push(json!({
+            "name": "key",
+            "description": "Press a key or keyboard shortcut chord as an array of key names, e.g. [\"win\", \"d\"], [\"ctrl\", \"t\"], [\"enter\"]. Never use Ctrl+D to minimize windows.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "chord": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["chord"]
+            }
+        }));
+        tools.push(json!({
+            "name": "scroll",
+            "description": "Scroll the mouse wheel. `delta` is whole wheel ticks in -20..20 (negative scrolls down, positive scrolls up; 3 small, 8 page).",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "delta": { "type": "integer" }
+                },
+                "required": ["delta"]
+            }
+        }));
+        if let Some(label) = delegate_model_label {
+            tools.push(json!({
+                "name": "delegate_pc_task",
+                "description": format!("Delegate a complex multi-step GUI task to the dedicated Computer & MCP model ({label}) while keeping voice responsive. Use for multi-step workflows (e.g. searching, filling forms, reading documents); use inspect/click/type/key/scroll directly for quick single actions."),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "goal": { "type": "string", "description": "Clear goal for the Computer & MCP agent." }
+                    },
+                    "required": ["goal"]
+                }
+            }));
+        }
     }
     tools
+}
+
+struct ToolOutcome {
+    id: String,
+    name: String,
+    result: String,
+    post_frame: Option<(&'static str, String)>,
+    elapsed_ms: u128,
 }
 
 fn live_view(
@@ -365,29 +449,6 @@ pub fn run(
         }
     };
 
-    let (tx, rx) = mpsc::channel::<Vec<f32>>();
-    let capture = audio::Capture::start(
-        audio::Source::Mic(if mic.is_empty() { None } else { Some(mic) }),
-        move |s| {
-            let _ = tx.send(s.to_vec());
-        },
-    );
-    let mut capture = match capture {
-        Ok(c) => c,
-        Err(err) => {
-            fail_live(&app, format!("Microphone error: {err}"));
-            return;
-        }
-    };
-    let audio_out = match audio_out::AudioOut::open() {
-        Ok(a) => a,
-        Err(err) => {
-            capture.stop();
-            fail_live(&app, format!("Speaker error: {err}"));
-            return;
-        }
-    };
-
     super::show(
         &app,
         Some(live_view(
@@ -401,6 +462,11 @@ pub fn run(
     );
 
     let app_async = app.clone();
+    let connect_started = Instant::now();
+    crate::log::line(format!(
+        "voice live: connecting (driver={driver:?}, model={model}, lang={stt_language}, echo_gate={echo_gate_on}, screen_share={screen_share_pref}, visual={include_visual})"
+    ));
+
     tauri::async_runtime::block_on(async move {
         let app = app_async;
         let Ok(parsed_url) = reqwest::Url::parse(&ws_url) else {
@@ -465,7 +531,20 @@ pub fn run(
             }
         };
 
-        let tools = live_tools(include_visual);
+        let delegate_label: Option<String> = app
+            .try_state::<Shared>()
+            .and_then(|s| {
+                let st = s.settings.lock().unwrap().clone();
+                if st.use_single_model || !st.desktop_control.enabled {
+                    return None;
+                }
+                if st.control_provider.trim().is_empty() && st.control_model.trim().is_empty() {
+                    return None;
+                }
+                let ctrl = super::router::resolve_route_for(&st, super::router::RouteRole::Control, "");
+                ctrl.is_multimodal.then(|| format!("{}/{}", ctrl.provider_id, ctrl.model))
+            });
+        let tools = live_tools(include_visual, delegate_label.as_deref());
         let assistant = super::brain::assistant_name(&app);
         let lang_hint = match stt_language.trim().to_ascii_lowercase().as_str() {
             "hi" => "The user speaks Hindi. Ignore background noise and unrelated scripts.",
@@ -473,13 +552,11 @@ pub fn run(
             "auto" => "Answer in the language the user speaks. Ignore room noise.",
             _ => "The user speaks English and Hindi (Hinglish). Treat room noise or unrelated scripts as silence.",
         };
-        let mode_hint = if include_visual {
-            "Computer control is ENABLED. Use normalized point {x,y} in [0,1] for clicks and call desktop_inspect to verify screen changes before retrying."
-        } else {
-            "Computer control is DISABLED (Chat-only mode). You cannot see or click on the screen; politely tell the user to turn on Computer & MCP if they ask you to control apps."
-        };
-        let sys_prompt = format!(
-            "You are {assistant}, a helpful voice assistant. {lang_hint} {mode_hint} Keep spoken answers concise and natural."
+        let sys_prompt = crate::desktop_control::context::build_live_system_prompt(
+            &assistant,
+            lang_hint,
+            include_visual,
+            delegate_label.as_deref(),
         );
         let setup_json = match driver {
             LiveDriverKind::GeminiLive => {
@@ -503,7 +580,8 @@ pub fn run(
                             if let Ok(v) = serde_json::from_str::<Value>(txt.as_ref()) {
                                 if v.get("setupComplete").is_some() {
                                     crate::log::line(format!(
-                                        "voice live: setupComplete received ({model}, lang={stt_language}, echo_gate={echo_gate_on})"
+                                        "voice live: setupComplete received ({}ms, model={model}, lang={stt_language}, echo_gate={echo_gate_on})",
+                                        connect_started.elapsed().as_millis()
                                     ));
                                     return Ok(());
                                 }
@@ -528,14 +606,45 @@ pub fn run(
             match setup_wait {
                 Ok(Ok(())) => {}
                 Ok(Err(msg)) => {
+                    let _ = ws.close(None).await;
                     fail_live(&app, msg);
                     return;
                 }
                 Err(_) => {
-                    crate::log::line(format!("voice live: setupComplete timeout ({model}), proceeding"));
+                    let _ = ws.close(None).await;
+                    fail_live(
+                        &app,
+                        format!("Gemini Live setupComplete timed out after 8 s (model={model})."),
+                    );
+                    return;
                 }
             }
         }
+
+        // Open microphone & speaker ONLY AFTER TLS + WebSocket + setupComplete succeed
+        // so zero stale noise is buffered during connection handshake.
+        let (mic_tx, mut mic_rx) = tokio::sync::mpsc::channel::<Vec<f32>>(64);
+        let mic_src = audio::Source::Mic(if mic.is_empty() { None } else { Some(mic) });
+        let (mut capture, mic_rate) = match audio::Capture::start_packets_16k(mic_src, mic_tx) {
+            Ok(v) => v,
+            Err(err) => {
+                let _ = ws.close(None).await;
+                fail_live(&app, format!("Microphone error: {err}"));
+                return;
+            }
+        };
+        crate::log::line(format!(
+            "voice live: mic ready ({mic_rate} Hz -> 16000 Hz, 20ms packets)"
+        ));
+        let audio_out = match audio_out::AudioOut::open() {
+            Ok(a) => a,
+            Err(err) => {
+                capture.stop();
+                let _ = ws.close(None).await;
+                fail_live(&app, format!("Speaker error: {err}"));
+                return;
+            }
+        };
 
         super::show(
             &app,
@@ -582,58 +691,91 @@ pub fn run(
         let mut user_transcript = String::new();
         let mut turn_finished = false;
         let mut hearing_badge_shown = false;
-        let mut stream_ended_sent = false;
+        let mut was_silenced = false;
+        let mut first_mic_logged = false;
         let mut echo_gate = echo::EchoGate::default();
         let mut meter = audio::BandMeter::default();
         let mut cancelled_ids = HashSet::<String>::new();
+        let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<ToolOutcome>();
+        let mut guard_tick = tokio::time::interval(Duration::from_millis(80));
+        guard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         while !stop.load(Ordering::Relaxed) {
-            if last_activity.elapsed() >= IDLE_DISCONNECT_SECS {
-                crate::log::line("voice live: 120s idle guard triggered, disconnecting");
-                break;
-            }
-
             let is_paused = paused.load(Ordering::Relaxed);
             let is_muted = muted.load(Ordering::Relaxed);
+            let is_silenced = is_paused || is_muted;
 
-            // Auto-pause on physical mouse takeover (> 36 px after an action) or double-Esc.
-            if !is_paused {
-                if let Some(why) = crate::desktop_control::guard::check_physical_takeover() {
-                    crate::log::line(format!("voice live: auto-paused ({why})"));
-                    let _ = super::voice_session_pause(app.clone());
-                    continue;
-                }
+            if is_silenced && !was_silenced {
+                was_silenced = true;
+                audio_out.clear();
+                echo_gate.interrupted();
+                user_transcript.clear();
+                transcript.clear();
+                hearing_badge_shown = false;
+                let end_msg = match driver {
+                    LiveDriverKind::GeminiLive => gemini::audio_stream_end_message(),
+                    LiveDriverKind::OpenAiRealtime | LiveDriverKind::CustomWs => {
+                        openai_realtime::input_audio_buffer_clear_message()
+                    }
+                };
+                let _ = ws.send(Message::Text(end_msg.to_string().into())).await;
+                super::clear_bands(&app);
+            } else if !is_silenced && was_silenced {
+                was_silenced = false;
             }
 
-            // Drain available mic chunks continuously so WASAPI buffers never overrun.
-            let mut merged = Vec::new();
-            while let Ok(c) = rx.try_recv() {
-                merged.extend_from_slice(&c);
-            }
-
-            if is_paused || is_muted {
-                if !stream_ended_sent && driver == LiveDriverKind::GeminiLive {
-                    stream_ended_sent = true;
-                    let _ = ws
-                        .send(Message::Text(gemini::audio_stream_end_message().to_string().into()))
-                        .await;
-                    let _ = app.emit_to(pill::LABEL, "pill-bands", [0.0f32; 9]);
-                    if crate::desktop::is_on_desktop(&app) {
-                        let _ = app.emit_to(crate::desktop::LABEL, "pill-bands", [0.0f32; 9]);
+            tokio::select! {
+                biased;
+                Some(done) = tool_rx.recv() => {
+                    if cancelled_ids.remove(&done.id) {
+                        crate::log::line(format!("voice live: dropped cancelled tool result {}", done.name));
+                        continue;
+                    }
+                    crate::log::line(format!(
+                        "voice live tool: {} done in {}ms ({})",
+                        done.name,
+                        done.elapsed_ms,
+                        tail_chars(done.result.trim(), 160)
+                    ));
+                    if let Some((mime, b64)) = done.post_frame {
+                        if driver == LiveDriverKind::GeminiLive {
+                            let digest = frame_digest(&b64);
+                            last_screen_digest = Some(digest);
+                            last_screen = Instant::now();
+                            let frame = gemini::image_frame_message(&b64, mime);
+                            let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                        }
+                    }
+                    match driver {
+                        LiveDriverKind::GeminiLive => {
+                            let reply = gemini::tool_response_message(&done.id, &done.name, &done.result);
+                            let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                        }
+                        LiveDriverKind::OpenAiRealtime | LiveDriverKind::CustomWs => {
+                            let msgs = openai_realtime::tool_output_messages(&done.id, &done.result);
+                            for m in msgs {
+                                let _ = ws.send(Message::Text(m.to_string().into())).await;
+                            }
+                        }
                     }
                 }
-            } else if !merged.is_empty() {
-                stream_ended_sent = false;
-                let allow_upload = !echo_gate_on || echo_gate.allow_mic_f32(&merged);
-                if allow_upload {
-                    if meter.feed(&merged) {
+                Some(packet) = mic_rx.recv() => {
+                    if is_silenced || packet.is_empty() {
+                        continue;
+                    }
+                    let consumed = audio_out.consumed_24k();
+                    let allow_upload = !echo_gate_on || echo_gate.allow_mic_f32_cursor(&packet, consumed);
+                    if !allow_upload {
+                        continue;
+                    }
+                    if meter.feed(&packet) {
                         let _ = app.emit_to(pill::LABEL, "pill-bands", meter.levels);
                         if crate::desktop::is_on_desktop(&app) {
                             let _ = app.emit_to(crate::desktop::LABEL, "pill-bands", meter.levels);
                         }
                     }
-                    let rms = (merged.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
-                        / merged.len() as f64)
+                    let rms = (packet.iter().map(|&x| (x as f64) * (x as f64)).sum::<f64>()
+                        / packet.len() as f64)
                         .sqrt();
                     if rms > 0.008 {
                         last_activity = Instant::now();
@@ -644,6 +786,24 @@ pub fn run(
                         && user_transcript.trim().is_empty()
                     {
                         hearing_badge_shown = true;
+                        // On-demand webpage/screen snapshot when Computer & MCP is ON
+                        // (works even when continuous 3 s liveScreenShare is Off!).
+                        if include_visual
+                            && driver == LiveDriverKind::GeminiLive
+                            && last_screen.elapsed() >= Duration::from_secs(2)
+                        {
+                            last_screen = Instant::now();
+                            if let Ok(Some((mime, img_b64))) =
+                                tokio::task::spawn_blocking(crate::desktop_control::capture_realtime_jpeg_base64).await
+                            {
+                                let digest = frame_digest(&img_b64);
+                                if last_screen_digest != Some(digest) {
+                                    last_screen_digest = Some(digest);
+                                    let frame = gemini::image_frame_message(&img_b64, mime);
+                                    let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                                }
+                            }
+                        }
                         super::show(
                             &app,
                             Some(live_view(
@@ -662,12 +822,12 @@ pub fn run(
                     }
                     let msg = match driver {
                         LiveDriverKind::GeminiLive => {
-                            let pcm = pcm16_le_bytes(&merged);
+                            let pcm = pcm16_le_bytes(&packet);
                             let b64 = crate::claude::base64_for(&pcm);
                             gemini::audio_chunk_message(&b64)
                         }
                         LiveDriverKind::OpenAiRealtime | LiveDriverKind::CustomWs => {
-                            let pcm = openai_realtime::resample_16k_to_24k_pcm16(&merged);
+                            let pcm = openai_realtime::resample_16k_to_24k_pcm16(&packet);
                             let b64 = crate::claude::base64_for(&pcm);
                             openai_realtime::audio_append_message(&b64)
                         }
@@ -675,30 +835,14 @@ pub fn run(
                     if ws.send(Message::Text(msg.to_string().into())).await.is_err() {
                         break;
                     }
-                }
-            }
-
-            // Optional dirty-gated screen sharing (only while active & unpaused)
-            if !is_paused
-                && screen_share_pref
-                && include_visual
-                && driver == LiveDriverKind::GeminiLive
-                && last_screen.elapsed() >= Duration::from_secs(3)
-            {
-                last_screen = Instant::now();
-                if let Ok(Some(png_b64)) =
-                    tokio::task::spawn_blocking(crate::desktop_control::capture_png_base64).await
-                {
-                    let digest = frame_digest(&png_b64);
-                    if last_screen_digest != Some(digest) {
-                        last_screen_digest = Some(digest);
-                        let frame = gemini::image_frame_message(&png_b64, "image/png");
-                        let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                    if !first_mic_logged {
+                        first_mic_logged = true;
+                        crate::log::line(format!(
+                            "voice live: first mic packet sent ({}ms since connect)",
+                            connect_started.elapsed().as_millis()
+                        ));
                     }
                 }
-            }
-
-            tokio::select! {
                 incoming = ws.next() => {
                     match incoming {
                         Some(Ok(m @ (Message::Text(_) | Message::Binary(_)))) => {
@@ -719,20 +863,32 @@ pub fn run(
                                         audio_out.clear();
                                         echo_gate.interrupted();
                                     }
-                                    if !ev.input_transcript.is_empty() && !is_paused {
+                                    if !ev.input_transcript.is_empty() && !is_silenced {
                                         if turn_finished {
                                             user_transcript.clear();
                                             transcript.clear();
                                             turn_finished = false;
+                                            // A fresh spoken turn clears soft yield so explicit new action requests run immediately.
+                                            crate::desktop_control::guard::clear_user_yield();
                                         }
                                         for t in ev.input_transcript {
+                                            // Instant local voice yes/no resolution when a confirm card is open.
+                                            if crate::desktop_control::guard::has_pending_confirm() {
+                                                if let Some(allow) = crate::desktop_control::guard::parse_voice_confirmation(&t) {
+                                                    crate::log::line(format!("voice live: spoken confirm allow={allow}"));
+                                                    if let Some(cid) = crate::desktop_control::guard::resolve_latest_confirm(allow) {
+                                                        let _ = app.emit_to(crate::island::WINDOW_LABEL, "approval-expired", format!("desktop:{cid}"));
+                                                    }
+                                                }
+                                            }
                                             user_transcript.push_str(&t);
                                         }
                                         hearing_badge_shown = true;
                                     }
-                                    if !ev.output_transcript.is_empty()
-                                        || !ev.text_chunks.is_empty()
-                                        || !ev.audio_b64.is_empty()
+                                    if !is_silenced
+                                        && (!ev.output_transcript.is_empty()
+                                            || !ev.text_chunks.is_empty()
+                                            || !ev.audio_b64.is_empty())
                                     {
                                         if turn_finished {
                                             transcript.clear();
@@ -743,10 +899,10 @@ pub fn run(
                                         fail_live(&app, format!("Live error: {err}"));
                                         break;
                                     }
-                                    if !is_paused {
+                                    if !is_silenced {
                                         for b64 in ev.audio_b64 {
                                             let bytes = base64_decode(&b64);
-                                            echo_gate.speaker_pcm16_24k(&bytes);
+                                            echo_gate.speaker_pcm16_24k_cursor(&bytes);
                                             audio_out.push_pcm16_24k(&bytes);
                                         }
                                         for t in ev.output_transcript {
@@ -761,22 +917,25 @@ pub fn run(
                                             crate::log::line(format!("voice live: cancelled tool {name}"));
                                             continue;
                                         }
-                                        if paused.load(Ordering::Relaxed)
-                                            && matches!(name.as_str(), "desktop_action" | "desktop_inspect" | "desktop_ui_tree")
-                                        {
-                                            let reply = gemini::tool_response_message(&id, &name, "Paused by user.");
+                                        if paused.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
+                                            let reply = gemini::tool_response_message(&id, &name, "Paused or muted by user.");
                                             let _ = ws.send(Message::Text(reply.to_string().into())).await;
                                             continue;
                                         }
-                                        crate::log::line(format!("voice live tool: {name}"));
+                                        let args_summary = summarize_tool_args(&name, &args);
+                                        crate::log::line(format!("voice live tool: {name} started {args_summary}"));
                                         let action_label = match name.as_str() {
                                             "open_app" => format!(
                                                 "Opening {}…",
                                                 args["name"].as_str().unwrap_or("app")
                                             ),
-                                            "desktop_inspect" | "desktop_ui_tree" => {
+                                            "inspect" | "desktop_inspect" | "desktop_ui_tree" => {
                                                 "Checking screen…".to_string()
                                             }
+                                            "click" => "Clicking…".into(),
+                                            "type" => "Typing…".into(),
+                                            "key" => "Shortcut…".into(),
+                                            "scroll" => "Scrolling…".into(),
                                             "desktop_action" => match args["kind"].as_str().unwrap_or("") {
                                                 "click" | "double_click" | "right_click" => "Clicking…".into(),
                                                 "type" => "Typing…".into(),
@@ -797,20 +956,46 @@ pub fn run(
                                         );
                                         v.action = Some(action_label);
                                         super::show(&app, Some(v));
-                                        let res = if name == "desktop_inspect" {
-                                            let (meta, img_opt, _) =
-                                                crate::desktop_control::tool_screenshot_with_image(&app);
-                                            if let Some(b64) = img_opt {
-                                                let frame = gemini::image_frame_message(&b64, "image/png");
-                                                let _ = ws.send(Message::Text(frame.to_string().into())).await;
-                                            }
-                                            meta
-                                        } else {
-                                            let (r, _) = super::run_tool(&app, &name, &args);
-                                            r
-                                        };
-                                        let reply = gemini::tool_response_message(&id, &name, &res);
-                                        let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                                        let app_t = app.clone();
+                                        let tx_t = tool_tx.clone();
+                                        let id_t = id.clone();
+                                        let name_t = name.clone();
+                                        let args_t = args.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let t0 = Instant::now();
+                                            let (result, post_frame) = if matches!(name_t.as_str(), "inspect" | "desktop_inspect") {
+                                                let (out, _, _) = crate::desktop_control::tool_inspect(&app_t);
+                                                let jpg = crate::desktop_control::capture_realtime_jpeg_base64();
+                                                (out, jpg)
+                                            } else if name_t == "delegate_pc_task" {
+                                                let goal = args_t["goal"].as_str().unwrap_or("").trim().to_string();
+                                                let mut brain = super::brain::Brain::default();
+                                                let text = brain
+                                                    .respond_with_role(&app_t, &goal, super::router::RouteRole::Control)
+                                                    .map(|r| {
+                                                        if !r.text.is_empty() { r.text } else { r.error.unwrap_or_else(|| "Task completed.".into()) }
+                                                    })
+                                                    .unwrap_or_else(|| "Delegated task finished.".into());
+                                                let jpg = crate::desktop_control::capture_realtime_jpeg_base64();
+                                                (text, jpg)
+                                            } else {
+                                                let (r, acted) = super::run_tool(&app_t, &name_t, &args_t);
+                                                let jpg = if acted && matches!(name_t.as_str(), "click" | "type" | "key" | "scroll" | "desktop_action" | "open_app") {
+                                                    std::thread::sleep(Duration::from_millis(180));
+                                                    crate::desktop_control::capture_realtime_jpeg_base64()
+                                                } else {
+                                                    None
+                                                };
+                                                (r, jpg)
+                                            };
+                                            let _ = tx_t.send(ToolOutcome {
+                                                id: id_t,
+                                                name: name_t,
+                                                result,
+                                                post_frame,
+                                                elapsed_ms: t0.elapsed().as_millis(),
+                                            });
+                                        });
                                     }
                                     if ev.turn_complete {
                                         turn_finished = true;
@@ -835,10 +1020,10 @@ pub fn run(
                                         audio_out.clear();
                                         echo_gate.interrupted();
                                     }
-                                    if !is_paused {
+                                    if !is_silenced {
                                         if let Some(b64) = ev.audio_b64 {
                                             let bytes = base64_decode(&b64);
-                                            echo_gate.speaker_pcm16_24k(&bytes);
+                                            echo_gate.speaker_pcm16_24k_cursor(&bytes);
                                             audio_out.push_pcm16_24k(&bytes);
                                         }
                                         if let Some(t) = ev.text_delta {
@@ -846,24 +1031,43 @@ pub fn run(
                                         }
                                     }
                                     if let Some((call_id, name, args)) = ev.tool_call {
-                                        if paused.load(Ordering::Relaxed)
-                                            && matches!(name.as_str(), "desktop_action" | "desktop_inspect" | "desktop_ui_tree")
-                                        {
-                                            let msgs = openai_realtime::tool_output_messages(&call_id, "Paused by user.");
+                                        if paused.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) {
+                                            let msgs = openai_realtime::tool_output_messages(&call_id, "Paused or muted by user.");
                                             for m in msgs {
                                                 let _ = ws.send(Message::Text(m.to_string().into())).await;
                                             }
                                             continue;
                                         }
-                                        let (res, _) = super::run_tool(&app, &name, &args);
-                                        let msgs = openai_realtime::tool_output_messages(&call_id, &res);
-                                        for m in msgs {
-                                            let _ = ws.send(Message::Text(m.to_string().into())).await;
-                                        }
+                                        let app_t = app.clone();
+                                        let tx_t = tool_tx.clone();
+                                        let id_t = call_id.clone();
+                                        let name_t = name.clone();
+                                        let args_t = args.clone();
+                                        tokio::task::spawn_blocking(move || {
+                                            let t0 = Instant::now();
+                                            let (result, _) = if name_t == "delegate_pc_task" {
+                                                let goal = args_t["goal"].as_str().unwrap_or("").trim().to_string();
+                                                let mut brain = super::brain::Brain::default();
+                                                let txt = brain
+                                                    .respond_with_role(&app_t, &goal, super::router::RouteRole::Control)
+                                                    .map(|r| if !r.text.is_empty() { r.text } else { r.error.unwrap_or_else(|| "Task completed.".into()) })
+                                                    .unwrap_or_else(|| "Delegated task finished.".into());
+                                                (txt, true)
+                                            } else {
+                                                super::run_tool(&app_t, &name_t, &args_t)
+                                            };
+                                            let _ = tx_t.send(ToolOutcome {
+                                                id: id_t,
+                                                name: name_t,
+                                                result,
+                                                post_frame: None,
+                                                elapsed_ms: t0.elapsed().as_millis(),
+                                            });
+                                        });
                                     }
                                 }
                             }
-                            if !is_paused {
+                            if !is_silenced {
                                 let phase = if audio_out.is_playing() { "speaking" } else { "listening" };
                                 let heard_now = user_transcript.trim();
                                 let reply_now = transcript.trim();
@@ -873,17 +1077,13 @@ pub fn run(
                                         Some(live_view(
                                             phase,
                                             if heard_now.is_empty() {
-                                                if is_muted {
-                                                    crate::i18n::t("Mic muted")
-                                                } else {
-                                                    crate::i18n::t("Listening…")
-                                                }
+                                                crate::i18n::t("Listening…")
                                             } else {
                                                 tail_chars(heard_now, 140)
                                             },
                                             tail_chars(reply_now, 220),
                                             false,
-                                            is_muted,
+                                            false,
                                             include_visual,
                                         )),
                                     );
@@ -919,15 +1119,46 @@ pub fn run(
                         _ => {}
                     }
                 }
-                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                _ = guard_tick.tick() => {
+                    if last_activity.elapsed() >= IDLE_DISCONNECT_SECS {
+                        crate::log::line("voice live: 120s idle guard triggered, disconnecting");
+                        break;
+                    }
+                    if !is_silenced {
+                        // Only double-Esc hard-pauses Live; normal mouse/keyboard browsing keeps
+                        // listening & screen context ON and uses soft input yield inside tool_action.
+                        if let Some(why) = crate::desktop_control::guard::check_double_esc_abort() {
+                            crate::log::line(format!("voice live: emergency pause ({why})"));
+                            let _ = super::voice_session_pause(app.clone());
+                            continue;
+                        }
+                        if screen_share_pref
+                            && include_visual
+                            && driver == LiveDriverKind::GeminiLive
+                            && last_screen.elapsed() >= Duration::from_secs(3)
+                        {
+                            last_screen = Instant::now();
+                            if let Ok(Some((mime, img_b64))) =
+                                tokio::task::spawn_blocking(crate::desktop_control::capture_realtime_jpeg_base64).await
+                            {
+                                let digest = frame_digest(&img_b64);
+                                if last_screen_digest != Some(digest) {
+                                    last_screen_digest = Some(digest);
+                                    let frame = gemini::image_frame_message(&img_b64, mime);
+                                    let _ = ws.send(Message::Text(frame.to_string().into())).await;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let _ = ws.close(None).await;
+        capture.stop();
         audio_out.clear();
         let _ = app.emit("live-session-ended", ());
     });
 
-    capture.stop();
     pill::update(&app, |s| s.voice = None);
 }
 
@@ -959,6 +1190,7 @@ mod tests {
         let audio = gemini::audio_chunk_message("AQID");
         assert_eq!(audio["realtimeInput"]["audio"]["mimeType"], "audio/pcm;rate=16000");
         assert_eq!(gemini::audio_stream_end_message()["realtimeInput"]["audioStreamEnd"], true);
+        assert_eq!(openai_realtime::input_audio_buffer_clear_message()["type"], "input_audio_buffer.clear");
 
         let ev = gemini::parse_server_message(&json!({
             "goAway": {},

@@ -144,6 +144,44 @@ fn edit_distance_at_most_one(a: &str, b: &str) -> bool {
     diffs <= 1
 }
 
+/// True when `phrase` contains at least one alphabetic character and all
+/// alphabetic characters are ASCII Latin (used to lock wake-mode Whisper to English).
+pub fn is_latin_phrase(phrase: &str) -> bool {
+    let mut has_alpha = false;
+    for c in phrase.chars() {
+        if c.is_alphabetic() {
+            if !c.is_ascii_alphabetic() {
+                return false;
+            }
+            has_alpha = true;
+        }
+    }
+    has_alpha
+}
+
+/// Generic phonetic folding for Latin wake words (stopgap for ASR accent drift):
+/// folds `v`/`w` -> `b`, `e` -> `a`, and collapses consecutive repeated characters.
+/// Non-ASCII words (e.g. Devanagari) are returned unchanged.
+pub fn phonetic_fold(word: &str) -> String {
+    if !word.is_ascii() {
+        return word.to_string();
+    }
+    let mut out = String::with_capacity(word.len());
+    let mut prev: Option<char> = None;
+    for c in word.chars() {
+        let mapped = match c {
+            'v' | 'w' => 'b',
+            'e' => 'a',
+            other => other,
+        };
+        if prev != Some(mapped) {
+            out.push(mapped);
+            prev = Some(mapped);
+        }
+    }
+    out
+}
+
 fn matches_wake_word(heard: &str, target: &str) -> bool {
     if heard == target {
         return true;
@@ -156,6 +194,12 @@ fn matches_wake_word(heard: &str, target: &str) -> bool {
     }
     if target.chars().count() >= 5 && edit_distance_at_most_one(heard, target) {
         return true;
+    }
+    if target.is_ascii() && heard.is_ascii() {
+        let pt = phonetic_fold(target);
+        if pt.chars().count() >= 5 && phonetic_fold(heard) == pt {
+            return true;
+        }
     }
     false
 }
@@ -185,23 +229,21 @@ pub fn after_wake_phrase(text: &str, phrase: &str) -> Option<String> {
         };
         if matched {
             // Reconstruct the trailing words from the original text by skipping
-            // `i + target.len()` normalized tokens.
+            // `i + target.len()` normalized tokens, advancing strictly forward
+            // so duplicate words earlier in the sentence never jump backwards.
             let mut skipped = 0usize;
             let mut byte_idx = text.len();
-            for (idx, part) in text.split_whitespace().enumerate() {
+            let base = text.as_ptr() as usize;
+            for part in text.split_whitespace() {
+                let part_start = (part.as_ptr() as usize).saturating_sub(base);
                 let count = normalize(part).split_whitespace().count();
                 if skipped + count > i + target.len() {
-                    // Find byte offset of `part` in `text`.
-                    let _ = idx;
-                    if let Some(pos) = text.find(part) {
-                        byte_idx = pos;
-                    }
+                    byte_idx = part_start.min(text.len());
                     break;
                 }
                 skipped += count;
                 if skipped == i + target.len() {
-                    let after_part = part.as_ptr() as usize - text.as_ptr() as usize + part.len();
-                    byte_idx = after_part.min(text.len());
+                    byte_idx = (part_start + part.len()).min(text.len());
                     break;
                 }
             }
@@ -419,5 +461,49 @@ mod tests {
             Some("chrome kholo")
         );
         assert_eq!(after_wake_phrase("Minerva!", "Minerva").as_deref(), Some(""));
+    }
+
+    #[test]
+    fn custom_wake_phrase_does_not_jump_backwards_on_duplicate_words() {
+        assert_eq!(
+            after_wake_phrase("open the door, JARVIS open settings", "JARVIS").as_deref(),
+            Some("open settings")
+        );
+        assert_eq!(
+            after_wake_phrase("foo bar hey-mochi baz foo", "hey mochi").as_deref(),
+            Some("baz foo")
+        );
+        assert_eq!(
+            after_wake_phrase("hi hi, JARVIS, hi-there!", "JARVIS").as_deref(),
+            Some("hi-there!")
+        );
+    }
+
+    #[test]
+    fn phonetic_folding_matches_minerva_variants_and_rejects_ordinary_phrases() {
+        assert!(is_latin_phrase("Minerva"));
+        assert!(is_latin_phrase("Hey Mochi"));
+        assert!(!is_latin_phrase("मिनर्वा"));
+        assert!(!is_latin_phrase("   "));
+
+        assert_eq!(phonetic_fold("minerva"), "minarba");
+        assert_eq!(phonetic_fold("minarba"), "minarba");
+        assert_eq!(phonetic_fold("minaarba"), "minarba");
+        assert_eq!(phonetic_fold("minerba"), "minarba");
+
+        // Variants seen in real coucou.log must wake Minerva:
+        assert_eq!(after_wake_phrase("Minarba, open Chrome", "Minerva").as_deref(), Some("open Chrome"));
+        assert_eq!(after_wake_phrase("Minaarba!", "Minerva").as_deref(), Some(""));
+        assert_eq!(after_wake_phrase("Hey Minerba check mail", "Minerva").as_deref(), Some("check mail"));
+
+        // Ordinary phrases must NOT wake Minerva:
+        assert_eq!(after_wake_phrase("never mind about that", "Minerva"), None);
+        assert_eq!(after_wake_phrase("dinner is ready", "Minerva"), None);
+        assert_eq!(after_wake_phrase("just give me a minute", "Minerva"), None);
+        assert_eq!(after_wake_phrase("okay cool lets go", "Minerva"), None);
+        assert_eq!(after_wake_phrase("open browser and search", "Minerva"), None);
+
+        // Short words (< 5 phonetic chars) must not match via phonetic folding alone.
+        assert_eq!(after_wake_phrase("bar", "war"), None);
     }
 }

@@ -145,14 +145,21 @@ body {
   box-shadow: 0 0 5px rgba(255, 69, 58, 0.5);
 }
 
+.mochi-card.voice {
+  background: rgba(12, 13, 16, 0.96);
+  animation: none;
+}
+
 .mochi-heard {
-  color: #9ea3ae;
+  color: #b5bac4;
   font-size: 11.5px;
   line-height: 1.3;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  max-height: calc(1.3em * 2);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   overflow: hidden;
+  word-break: break-word;
 }
 
 .mochi-action {
@@ -168,10 +175,12 @@ body {
   color: #f4f5f7;
   font-size: 12px;
   line-height: 1.35;
-  display: -webkit-box;
-  -webkit-line-clamp: 3;
-  -webkit-box-orient: vertical;
+  max-height: calc(1.35em * 3);
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   overflow: hidden;
+  word-break: break-word;
 }
 
 .mochi-notif-app {

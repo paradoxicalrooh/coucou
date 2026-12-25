@@ -93,6 +93,38 @@ export interface FlowPrefs {
   liveCustomUrl?: string;
   liveScreenShare?: boolean;
   routerFastModel?: string;
+  voiceIdEnabled?: boolean;
+  voiceIdThreshold?: number;
+}
+
+export interface VoiceIdStatus {
+  modelPresent: boolean;
+  modelDownloading: boolean;
+  downloadProgress: number;
+  downloadError: string | null;
+  enrolled: boolean;
+  samplesCount: number;
+  pendingSamples: number;
+  updatedAt: number | null;
+  enabled: boolean;
+  threshold: number;
+}
+
+export interface VoiceIdSampleResult {
+  ok: boolean;
+  sampleIndex: number;
+  totalNeeded: number;
+  enrolled: boolean;
+  quality: number;
+  error: string | null;
+}
+
+export interface VoiceIdTestResult {
+  ok: boolean;
+  score: number;
+  threshold: number;
+  matched: boolean;
+  error: string | null;
 }
 
 export type ModelState =
@@ -102,9 +134,11 @@ export type ModelState =
   | { state: "failed"; error: string };
 
 export interface ModelsStatus {
+  kws?: ModelState;
   parakeet: ModelState;
   whisperBase?: ModelState;
   whisperSmall?: ModelState;
+  kwsMb?: number;
   downloadMb: number;
   whisperBaseMb?: number;
   whisperSmallMb?: number;
@@ -274,14 +308,19 @@ export const FlowBridge = {
   copy: (text: string) => call<boolean>("flow_copy", { text }),
   pasteAgain: () => call<void>("flow_paste_again"),
   download: () => call<void>("flow_models_download"),
-  downloadKind: (kind: "parakeet" | "whisper_base" | "whisper_small") =>
+  downloadKind: (kind: "kws" | "parakeet" | "whisper_base" | "whisper_small") =>
     call<void>("flow_model_download", { kind }),
   removeModels: () => call<void>("flow_models_remove"),
-  removeModelsKind: (kind: "parakeet" | "whisper_base" | "whisper_small" | "all") =>
+  removeModelsKind: (kind: "kws" | "parakeet" | "whisper_base" | "whisper_small" | "all") =>
     call<void>("flow_model_remove", { kind }),
   voiceEdit: (text: string, instruction: string) =>
     callOrThrow<string>("flow_voice_edit", { text, instruction }),
   voiceRouteInfo: (role?: "voice" | "control") => call<RouteTarget>("voice_route_info", role ? { role } : {}),
+  voiceApplyRecommended: (providerId?: string) =>
+    call<{ transport: string; liveDriver: string; liveModel: string; message: string }>(
+      "voice_apply_recommended",
+      providerId ? { providerId } : {},
+    ),
 
   notes: () => call<NotesState>("notes_state"),
   startNote: () => callOrThrow<string>("notes_start"),
@@ -312,6 +351,11 @@ export const FlowBridge = {
   voiceSessionResume: () => call<boolean>("voice_session_resume"),
   voiceSessionStop: () => call<void>("voice_session_stop"),
   voiceToggleMute: () => call<boolean>("voice_toggle_mute"),
+  voiceIdStatus: () => call<VoiceIdStatus>("voice_id_status"),
+  voiceIdDownloadModel: () => call<void>("voice_id_download_model"),
+  voiceIdRecordSample: (micName?: string) => call<VoiceIdSampleResult>("voice_id_record_sample", { micName: micName ?? "" }),
+  voiceIdTestSample: (micName?: string) => call<VoiceIdTestResult>("voice_id_test_sample", { micName: micName ?? "" }),
+  voiceIdReset: () => call<VoiceIdStatus>("voice_id_reset"),
 };
 
 /** One colour per person in a call: you first, then the others. */

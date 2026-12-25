@@ -281,9 +281,53 @@ function content(l: Look): HTMLElement {
   return c;
 }
 
+function tailCaption(text: string, maxChars: number): string {
+  const chars = Array.from(text);
+  if (chars.length <= maxChars) return text;
+  const slice = chars.slice(chars.length - maxChars).join("");
+  const firstSpace = slice.indexOf(" ");
+  const clean = firstSpace > 0 && firstSpace < 18 ? slice.slice(firstSpace + 1) : slice;
+  return `…${clean}`;
+}
+
+interface VoiceBubbleRefs {
+  el: HTMLElement;
+  chip: HTMLElement;
+  heard: HTMLElement;
+  answer: HTMLElement;
+}
+
+let voiceBubble: VoiceBubbleRefs | null = null;
+
+function ensureVoiceBubble(v: NonNullable<PillState["voice"]>): HTMLElement {
+  if (!voiceBubble) {
+    const b = el("div", "bubble voice");
+    const top = el("div", "voice-top");
+    const chip = el("span", "pc-chip");
+    const heard = el("span", "heard");
+    const answer = el("span", "answer");
+    top.append(chip, heard);
+    b.append(top, answer);
+    voiceBubble = { el: b, chip, heard, answer };
+  }
+  voiceBubble.chip.className = v.pcArmed ? "pc-chip armed" : "pc-chip";
+  voiceBubble.chip.textContent = v.pcArmed ? t("PC") : t("Chat");
+  const rawHeard = v.heard || (v.paused ? t("Paused") : v.muted ? t("Mic muted") : t("Listening…"));
+  voiceBubble.heard.textContent = tailCaption(rawHeard, 110);
+  if (v.answer) {
+    voiceBubble.answer.style.display = "";
+    voiceBubble.answer.textContent = tailCaption(v.answer, 170);
+  } else {
+    voiceBubble.answer.style.display = "none";
+    voiceBubble.answer.textContent = "";
+  }
+  return voiceBubble.el;
+}
+
 function bubble(): HTMLElement | null {
   const a = state.announcement;
   if (a) {
+    voiceBubble = null;
     const b = el("div", "bubble announce");
     const icon = el("span", "icon");
     const name = { mic: "mic", lock: "lock", clipboard: "copy", download: "download", check: "check", error: "x" }[a.icon] ?? "check";
@@ -304,14 +348,9 @@ function bubble(): HTMLElement | null {
   }
   const v = state.voice;
   if (v && (v.heard || v.answer || v.phase === "listening" || v.phase === "paused")) {
-    const b = el("div", "bubble voice");
-    const top = el("div", "voice-top");
-    const chip = el("span", v.pcArmed ? "pc-chip armed" : "pc-chip", v.pcArmed ? t("PC") : t("Chat"));
-    top.append(chip, el("span", "heard", v.heard || (v.paused ? t("Paused") : v.muted ? t("Mic muted") : t("Listening…"))));
-    b.append(top);
-    if (v.answer) b.append(el("span", "answer", v.answer));
-    return b;
+    return ensureVoiceBubble(v);
   }
+  voiceBubble = null;
   const text = tooltip ?? (vertical() ? messageText() : null);
   return text ? el("div", "bubble", text) : null;
 }
@@ -359,10 +398,14 @@ function render() {
   // pointerenter on the button under the cursor, which renders again, in a
   // loop that also eats every click (the press and the release land on a
   // node that was removed in between).
-  for (const old of root.querySelectorAll(".bubble, .vmenu")) old.remove();
   const vm = voiceMenu();
   const b = vm ?? bubble();
-  if (b) root.prepend(b);
+  // Reuse the persistent voice bubble node in place so streaming word updates
+  // never tear down the background or replay the pop animation.
+  for (const old of root.querySelectorAll(".bubble, .vmenu")) {
+    if (old !== b) old.remove();
+  }
+  if (b && b.parentNode !== root) root.prepend(b);
   if (capsule.parentNode !== root) root.append(capsule);
   mochi.setState(state.phase === "thinking" || state.voice?.phase === "thinking" ? "thinking" : "idle");
   wake();
@@ -530,6 +573,8 @@ interface Say {
 }
 
 let speaking = false;
+let activeAudio: HTMLAudioElement | null = null;
+let stopCurrentSpeech: (() => void) | null = null;
 
 /** The system's voice in the answer's language, a woman's or a man's when the system says. */
 function systemVoice(lang: string | null, gender: string): SpeechSynthesisVoice | null {
@@ -570,15 +615,36 @@ async function sayWithSystem(text: string, lang: string | null, gender: string):
 async function sayMp3(base64: string): Promise<boolean> {
   try {
     const audio = new Audio(`data:audio/mpeg;base64,${base64}`);
+    activeAudio = audio;
     await audio.play();
     await new Promise<void>((resolve) => {
+      stopCurrentSpeech = () => resolve();
       audio.onended = () => resolve();
       audio.onerror = () => resolve();
     });
     return true;
   } catch {
     return false;
+  } finally {
+    if (activeAudio) {
+      activeAudio.pause();
+      activeAudio.src = "";
+      activeAudio = null;
+    }
+    stopCurrentSpeech = null;
   }
+}
+
+function cancelSpeech() {
+  try { window.speechSynthesis?.cancel(); } catch { /* ignore */ }
+  if (activeAudio) {
+    try { activeAudio.pause(); activeAudio.src = ""; } catch { /* ignore */ }
+    activeAudio = null;
+  }
+  const done = stopCurrentSpeech;
+  stopCurrentSpeech = null;
+  done?.();
+  speaking = false;
 }
 
 async function say(s: Say) {
@@ -625,6 +691,7 @@ async function main() {
     if (!inside) setHovered(false);
   });
   void onEvent<Say>("voice-say", (s) => void say(s));
+  void onEvent("voice-stop-speech", () => cancelSpeech());
   void onEvent<Settings>("settings-changed", (s) => {
     setLanguage(resolveLanguage(s.language, systemLanguages()));
     render();

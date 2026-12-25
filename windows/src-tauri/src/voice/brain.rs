@@ -79,6 +79,11 @@ fn tools(include_desktop_visual: bool) -> Vec<Value> {
                 "required": ["recipient", "subject", "body"]
             }
         }),
+        json!({
+            "name": "pc_status",
+            "description": "Read current PC vitals and health alerts: CPU %, RAM %, free disk space, battery %, top 3 RAM-heavy apps, startup app count, and reclaimable temp size.",
+            "input_schema": { "type": "object", "properties": {} }
+        }),
         json!({ "type": "web_search_20250305", "name": "web_search", "max_uses": 3 }),
     ];
     if include_desktop_visual {
@@ -129,12 +134,14 @@ pub fn assistant_name(app: &AppHandle) -> String {
     trimmed.to_string()
 }
 
-fn system_prompt(name: &str, pills: &str) -> String {
+fn system_prompt(name: &str, pills: &str, include_visual: bool) -> String {
     let t = crate::platform::local_time();
     let os = if cfg!(windows) { "Windows" } else { "Linux" };
+    let env_line = crate::desktop_control::context::compact_env_line(include_visual);
     format!(
         "You are {name}, a voice assistant living at the top of the screen of the user's {os} computer, a bit like Jarvis: \
 quick, warm, a little playful. Never call yourself Coucou unless your name is Coucou. It is {:04}-{:02}-{:02} {:02}:{:02}.\n\
+{env_line}\n\
 Everything you write is read aloud: answer in the language the user spoke (for Hindi, write natural conversational Hindi in Devanagari script so text-to-speech pronounces it clearly), in one or two short sentences, \
 no markdown, no lists, no emojis, no links.\n\
 Act with the tools instead of describing: pills, music, service_info for the user's own data, open_app, \
@@ -168,6 +175,15 @@ fn openai_tools(include_desktop_visual: bool) -> Vec<Value> {
 
 impl Brain {
     pub fn respond(&mut self, app: &AppHandle, transcript: &str) -> Option<Reply> {
+        self.respond_with_role(app, transcript, super::router::RouteRole::Voice)
+    }
+
+    pub fn respond_with_role(
+        &mut self,
+        app: &AppHandle,
+        transcript: &str,
+        role: super::router::RouteRole,
+    ) -> Option<Reply> {
         if self.last.elapsed() > FORGET_AFTER {
             self.messages.clear();
         }
@@ -193,7 +209,7 @@ impl Brain {
         let fast_override = crate::flow::get(app)
             .map(|f| f.store.lock().unwrap().prefs.router_fast_model.clone())
             .unwrap_or_default();
-        let route = super::router::resolve_route(&settings, &fast_override);
+        let route = super::router::resolve_route_for(&settings, role, &fast_override);
         let desktop_enabled = settings.desktop_control.enabled;
 
         // Enforce Multimodal vs Text-Only Limited Mode gate: never capture screenshots
@@ -211,7 +227,7 @@ impl Brain {
         self.trim();
         let pills = super::ask_island(app, "pills", json!({ "action": "list" })).unwrap_or_default();
         let name = assistant_name(app);
-        let system = system_prompt(&name, &pills);
+        let system = system_prompt(&name, &pills, include_visual);
 
         if route.is_local_server {
             return self.respond_local_server(app, &settings, &route.provider_id, &route.model, &system, include_visual);

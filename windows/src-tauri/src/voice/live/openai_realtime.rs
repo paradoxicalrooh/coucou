@@ -54,6 +54,12 @@ pub fn audio_append_message(pcm16_24k_b64: &str) -> Value {
     })
 }
 
+pub fn input_audio_buffer_clear_message() -> Value {
+    json!({
+        "type": "input_audio_buffer.clear"
+    })
+}
+
 pub fn tool_output_messages(call_id: &str, result: &str) -> [Value; 2] {
     [
         json!({

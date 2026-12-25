@@ -30,7 +30,8 @@ export type IslandViewName =
   | "music"
   | "clipboard"
   | "bell"
-  | "capture";
+  | "capture"
+  | "control";
 
 export type BotStateName =
   | "idle"
@@ -116,6 +117,8 @@ export const VIEW_LAYOUTS: Record<IslandViewName, ViewLayout> = {
   bell: { height: 280, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
   // Capture tab: full screen, region, FFmpeg recording + Capture card & 30-day history.
   capture: { height: 236, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
+  // iOS / One UI 9-inspired Control Center (Wi-Fi, BT, Flight, Hotspot, Project, Sliders).
+  control: { height: 280, botX: 64, botY: null, botDiameter: 56, agentMode: "none" },
 };
 
 // The upload views above are only the fallback geometry. Once a file is actually

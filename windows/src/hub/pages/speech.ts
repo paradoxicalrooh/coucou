@@ -46,7 +46,7 @@ function keyEditor(secretKey: string, placeholder: string): HTMLElement {
 
 function modelDownloadControl(
   ctx: HubContext,
-  kind: "parakeet" | "whisper_base" | "whisper_small",
+  kind: "kws" | "parakeet" | "whisper_base" | "whisper_small",
   pick: (m: ModelsStatus) => ModelState | undefined,
 ): HTMLElement {
   const el = h("div", { style: "display:flex;align-items:center;gap:8px" });
@@ -76,12 +76,13 @@ function modelDownloadControl(
         }, "", true),
       );
     } else {
-      const ok = h("button", { class: "hub-link", style: "color:var(--hub-green)", text: `✓ ${t("Installed")}`, title: t("Remove") });
-      ok.addEventListener("click", () => {
-        confirming = true;
-        draw(ctx.status.models);
-      });
-      el.append(ok);
+      el.append(
+        h("span", { class: "hub-note", style: "color:var(--hub-green)", text: `✓ ${t("Installed")}` }),
+        button(t("Remove"), () => {
+          confirming = true;
+          draw(ctx.status.models);
+        }, "", true),
+      );
     }
   };
   draw(ctx.status.models);
@@ -198,20 +199,26 @@ export async function speechPage(page: HTMLElement, ctx: HubContext) {
   page.append(
     card(
       row(
+        t("Wake Spotter KWS (~{0} MB)", { 0: status.models.kwsMb ?? 16 }),
+        t("Tiny offline streaming wake-word detector (~5 MB on disk, <1% CPU). Recommended over Whisper Base."),
+        modelDownloadControl(ctx, "kws", (m) => m.kws),
+      ),
+      divider(),
+      row(
         t("Parakeet TDT 0.6B (~{0} MB)", { 0: status.models.downloadMb }),
-        t("Fast NVIDIA model (25 languages) + speaker diarizer."),
+        t("Fast NVIDIA model (25 languages) + speaker diarizer. Remove anytime if unused."),
         modelDownloadControl(ctx, "parakeet", (m) => m.parakeet),
       ),
       divider(),
       row(
         t("Whisper Base ONNX (~{0} MB)", { 0: status.models.whisperBaseMb ?? 160 }),
-        t("Lightweight 99-language offline Whisper inside sherpa-onnx."),
+        t("Lightweight 99-language offline Whisper inside sherpa-onnx. Remove anytime if unused."),
         modelDownloadControl(ctx, "whisper_base", (m) => m.whisperBase),
       ),
       divider(),
       row(
         t("Whisper Small ONNX (~{0} MB)", { 0: status.models.whisperSmallMb ?? 375 }),
-        t("Higher-accuracy 99-language offline Whisper."),
+        t("Higher-accuracy 99-language offline Whisper. Remove anytime if unused."),
         modelDownloadControl(ctx, "whisper_small", (m) => m.whisperSmall),
       ),
     ),

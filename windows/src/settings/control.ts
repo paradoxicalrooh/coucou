@@ -132,6 +132,15 @@ export function controlSection(settings: Settings, save: () => Promise<void>): H
           void save();
         }),
       ),
+      divider(),
+      row(
+        t("Calm pacing (300 ms pre-click guard)"),
+        t("Pauses 300 ms before synthetic clicks and aborts cleanly if you move the mouse (DeskDive safety guard)."),
+        toggle(dc.calmPacing !== false, (on) => {
+          settings.desktopControl = { ...settings.desktopControl, calmPacing: on };
+          void save();
+        }),
+      ),
     ),
     label(t("Safety guardrails & emergency stop")),
     card(

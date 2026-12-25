@@ -153,6 +153,10 @@ pub struct Prefs {
     pub live_screen_share: bool,
     /// Optional fast classifier model name for Tier 1 of the 2-tier Rust command router (empty = rule fast-path -> active model).
     pub router_fast_model: String,
+    /// Local CAM++ Voice ID verification (ignores background voices/TV once enrolled).
+    pub voice_id_enabled: bool,
+    /// Cosine similarity threshold for Voice ID matching (0.35 relaxed .. 0.65 strict, default 0.50).
+    pub voice_id_threshold: f32,
 }
 
 impl Default for Prefs {
@@ -191,6 +195,8 @@ impl Default for Prefs {
             live_custom_url: String::new(),
             live_screen_share: false,
             router_fast_model: String::new(),
+            voice_id_enabled: false,
+            voice_id_threshold: 0.50,
         }
     }
 }

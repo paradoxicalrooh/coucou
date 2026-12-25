@@ -163,6 +163,14 @@ pub struct Settings {
     pub desktop_control: DesktopControlSettings,
     /// First-run setup walkthrough completion flag (false shows Setup Wizard on Hub launch).
     pub onboarding_completed: bool,
+    /// Show the dedicated Control Center icon tab in the open notch header.
+    pub control_center_enabled: bool,
+    /// DeskDive-style shared single model toggle: when true, Voice & Computer Control follow the active Chat model.
+    pub use_single_model: bool,
+    /// OpenUltron-style one-shot PC health scan shortly after launch (zero polling).
+    pub startup_scan_enabled: bool,
+    /// Speak the startup scan summary aloud if Voice output is enabled.
+    pub startup_scan_speak: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -173,15 +181,18 @@ pub struct DesktopControlSettings {
     pub mode: String,
     pub exclude_coucou_windows: bool,
     pub max_steps: u32,
+    /// DeskDive-style 300 ms pre-click guard: aborts click if physical mouse moves > 6 px.
+    pub calm_pacing: bool,
 }
 
 impl Default for DesktopControlSettings {
     fn default() -> Self {
         Self {
             enabled: false,
-            mode: "balanced".into(),
+            mode: "auto".into(),
             exclude_coucou_windows: true,
             max_steps: 12,
+            calm_pacing: true,
         }
     }
 }
@@ -417,6 +428,10 @@ impl Default for Settings {
             control_model: String::new(),
             desktop_control: DesktopControlSettings::default(),
             onboarding_completed: false,
+            control_center_enabled: true,
+            use_single_model: true,
+            startup_scan_enabled: true,
+            startup_scan_speak: false,
         }
     }
 }
@@ -781,9 +796,14 @@ mod tests {
     "enabled": true,
     "mode": "strict",
     "excludeCoucouWindows": false,
-    "maxSteps": 8
+    "maxSteps": 8,
+    "calmPacing": true
   },
-  "onboardingCompleted": true
+  "onboardingCompleted": true,
+  "controlCenterEnabled": true,
+  "useSingleModel": true,
+  "startupScanEnabled": true,
+  "startupScanSpeak": false
 }"##;
 
     fn custom() -> Value {
@@ -1337,6 +1357,10 @@ mod tests {
                 "controlModel",
                 "desktopControl",
                 "onboardingCompleted",
+                "controlCenterEnabled",
+                "useSingleModel",
+                "startupScanEnabled",
+                "startupScanSpeak",
             ]
         );
         let _ = std::fs::remove_dir_all(&dir);

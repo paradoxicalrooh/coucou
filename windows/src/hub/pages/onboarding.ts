@@ -10,8 +10,9 @@ import { PROVIDERS, activeModel, providerDef, withModel } from "../../core/provi
 import type { HubContext } from "../shell";
 import { activeRoleBadge, button, card, divider, invalidateModelCache, label, row, searchableModelField, segmented, select, toggle } from "../ui";
 import { modelsControl } from "./flowsettings";
+import { buildVoiceIdSection } from "./voice_id";
 
-const TOTAL_STEPS = 6;
+const TOTAL_STEPS = 7;
 
 const CLOUD_PROVIDERS = [
   { id: "anthropic" as const, name: "Anthropic (Claude)", placeholder: "sk-ant-…" },
@@ -28,6 +29,7 @@ export async function onboardingPage(page: HTMLElement, ctx: HubContext) {
   let micLevel = 0;
   let micStream: MediaStream | null = null;
   let micTimer: number | null = null;
+  let disposeVoiceId: (() => void) | null = null;
 
   const stopMicMeter = () => {
     if (micTimer !== null) {
@@ -44,6 +46,8 @@ export async function onboardingPage(page: HTMLElement, ctx: HubContext) {
   ctx.onLeave = () => {
     offWake?.();
     offWake = null;
+    disposeVoiceId?.();
+    disposeVoiceId = null;
     stopMicMeter();
   };
 
@@ -69,8 +73,9 @@ export async function onboardingPage(page: HTMLElement, ctx: HubContext) {
     () => t("2. Speech & Mic"),
     () => t("3. AI Models"),
     () => t("4. Wake Phrase"),
-    () => t("5. PC Control"),
-    () => t("6. Ready"),
+    () => t("5. Voice ID"),
+    () => t("6. PC Control"),
+    () => t("7. Ready"),
   ];
 
   async function loadSettings() {
@@ -424,6 +429,24 @@ export async function onboardingPage(page: HTMLElement, ctx: HubContext) {
     }
 
     if (step === 4) {
+      disposeVoiceId?.();
+      disposeVoiceId = null;
+      body.append(label(t("Voice ID (optional)")));
+      const sec = await buildVoiceIdSection(ctx, { compact: true });
+      disposeVoiceId = sec.dispose;
+      body.append(
+        sec.el,
+        h("div", {
+          class: "hub-note",
+          text: t("Training your voice prevents TV, YouTube, or other speakers from triggering commands. You can also skip this and train later in Voice & AI → Voice ID."),
+        }),
+      );
+      return;
+    }
+
+    if (step === 5) {
+      disposeVoiceId?.();
+      disposeVoiceId = null;
       const dc = settings.desktopControl;
       const snapOut = h("div", { class: "hub-note", text: "" });
       const testBtn = button(t("Inspect window"), () => {

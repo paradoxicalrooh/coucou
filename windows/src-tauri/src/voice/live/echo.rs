@@ -1,7 +1,8 @@
-//! Speaker-to-microphone echo gate ported from DeskDive (`src/models/brain/echo.rs`).
+//! Speaker-to-microphone echo gate ported from DeskDive (`src/models/brain/echo.rs`),
+//! synchronized directly to `AudioOut`'s actual consumed 24 kHz sample cursor
+//! (zero wall-clock drift).
 //!
-//! Tracks queued 24 kHz playback chunk timestamps and mean-square energy (never recording
-//! audio). During playback + a 150 ms echo tail, microphone chunks are suppressed unless
+//! During playback + a 150 ms echo tail, microphone chunks are suppressed unless
 //! near-end speech exceeds 1.5x speaker RMS (2.25x power), preserving barge-in while
 //! preventing speaker feedback loops and phantom foreign-script transcriptions.
 
@@ -15,14 +16,16 @@ const MAX_CHUNKS: usize = 1024;
 
 #[derive(Default)]
 pub struct EchoGate {
-    playback: VecDeque<Chunk>,
-    tail_end: Option<Instant>,
     voice_until: Option<Instant>,
+    cursor_chunks: VecDeque<CursorChunk>,
+    enqueued_24k: u64,
+    last_audible_at: Option<Instant>,
+    last_audible_power: f64,
 }
 
-struct Chunk {
-    start: Instant,
-    end: Instant,
+struct CursorChunk {
+    start: u64,
+    end: u64,
     power: f64,
 }
 
@@ -42,8 +45,9 @@ fn power_f32_as_i16(samples: &[f32]) -> f64 {
 }
 
 impl EchoGate {
-    /// Record raw little-endian PCM16 @ 24 kHz mono speaker output chunks.
-    pub fn speaker_pcm16_24k(&mut self, bytes: &[u8]) {
+    /// Record raw little-endian PCM16 @ 24 kHz mono speaker output chunks synced
+    /// to `AudioOut`'s actual consumed sample cursor (zero wall-clock drift).
+    pub fn speaker_pcm16_24k_cursor(&mut self, bytes: &[u8]) {
         if bytes.len() < 2 {
             return;
         }
@@ -51,72 +55,77 @@ impl EchoGate {
             .chunks_exact(2)
             .map(|c| i16::from_le_bytes([c[0], c[1]]))
             .collect();
-        self.speaker(&samples);
-    }
-
-    pub fn speaker(&mut self, pcm: &[i16]) {
-        self.speaker_at(pcm, Instant::now());
-    }
-
-    pub fn speaker_at(&mut self, pcm: &[i16], now: Instant) {
-        self.expire(now);
-        let duration = Duration::from_secs_f64(pcm.len() as f64 / 24_000.0);
-        let start = self.tail_end.map_or(now, |end| end.max(now));
-        let end = start + duration;
-        self.tail_end = Some(end);
-        let chunk_power = power_i16(pcm);
+        let len = samples.len() as u64;
+        let start = self.enqueued_24k;
+        let end = start + len;
+        self.enqueued_24k = end;
+        let chunk_power = power_i16(&samples);
         if chunk_power < SILENCE_POWER {
             return;
         }
-        if self.playback.len() >= MAX_CHUNKS {
-            if let Some(last) = self.playback.back_mut() {
+        if self.cursor_chunks.len() >= MAX_CHUNKS {
+            if let Some(last) = self.cursor_chunks.back_mut() {
                 last.end = end;
                 last.power = last.power.max(chunk_power);
                 return;
             }
         }
-        self.playback.push_back(Chunk {
+        self.cursor_chunks.push_back(CursorChunk {
             start,
             end,
             power: chunk_power,
         });
     }
 
-    fn expire(&mut self, now: Instant) {
+    fn cursor_speaker_power(&mut self, consumed_24k: u64, now: Instant) -> f64 {
         while self
-            .playback
+            .cursor_chunks
             .front()
-            .is_some_and(|c| now >= c.end + ECHO_TAIL)
+            .is_some_and(|c| consumed_24k >= c.end)
         {
-            self.playback.pop_front();
+            if let Some(done) = self.cursor_chunks.pop_front() {
+                self.last_audible_at = Some(now);
+                self.last_audible_power = done.power;
+            }
         }
-    }
-
-    fn speaker_power(&mut self, now: Instant) -> f64 {
-        self.expire(now);
-        self.playback
+        let active = self
+            .cursor_chunks
             .iter()
-            .take_while(|chunk| chunk.start <= now)
+            .take_while(|c| c.start <= consumed_24k)
             .map(|c| c.power)
-            .fold(0.0, f64::max)
+            .fold(0.0, f64::max);
+        if active >= SILENCE_POWER {
+            self.last_audible_at = Some(now);
+            self.last_audible_power = active;
+            return active;
+        }
+        if self
+            .last_audible_at
+            .is_some_and(|t| now.saturating_duration_since(t) < ECHO_TAIL)
+        {
+            return self.last_audible_power;
+        }
+        0.0
     }
 
-    /// Returns true when the microphone chunk should be uploaded to Live.
-    pub fn allow_mic_f32(&mut self, samples: &[f32]) -> bool {
-        self.allow_mic_power(power_f32_as_i16(samples), Instant::now())
+    /// Returns true when the microphone chunk should be uploaded to Live,
+    /// using the speaker callback's actual consumed 24 kHz sample position.
+    pub fn allow_mic_f32_cursor(&mut self, samples: &[f32], consumed_24k: u64) -> bool {
+        self.allow_mic_f32_cursor_at(samples, consumed_24k, Instant::now())
     }
 
-    #[cfg(test)]
-    pub fn microphone_at(&mut self, pcm: &[i16], now: Instant) -> bool {
-        self.allow_mic_power(power_i16(pcm), now)
-    }
-
-    fn allow_mic_power(&mut self, mic_power: f64, now: Instant) -> bool {
-        let speaker = self.speaker_power(now);
+    fn allow_mic_f32_cursor_at(
+        &mut self,
+        samples: &[f32],
+        consumed_24k: u64,
+        now: Instant,
+    ) -> bool {
+        let speaker = self.cursor_speaker_power(consumed_24k, now);
         if speaker < SILENCE_POWER {
             return true;
         }
         // Require a distinct near-end signal (1.5x speaker RMS = 2.25x power) during playback.
+        let mic_power = power_f32_as_i16(samples);
         if mic_power > speaker * 2.25 {
             self.voice_until = Some(now + VOICE_HOLD);
             return true;
@@ -125,14 +134,17 @@ impl EchoGate {
     }
 
     pub fn interrupted(&mut self) {
-        self.playback.clear();
-        self.tail_end = None;
         self.voice_until = None;
+        self.cursor_chunks.clear();
+        self.enqueued_24k = 0;
+        self.last_audible_at = None;
+        self.last_audible_power = 0.0;
     }
 
     #[cfg(test)]
-    pub fn allows_activity_at(&mut self, now: Instant) -> bool {
-        self.speaker_power(now) < SILENCE_POWER || self.voice_until.is_some_and(|end| now < end)
+    fn allows_activity_at(&mut self, consumed_24k: u64, now: Instant) -> bool {
+        self.cursor_speaker_power(consumed_24k, now) < SILENCE_POWER
+            || self.voice_until.is_some_and(|end| now < end)
     }
 }
 
@@ -140,48 +152,61 @@ impl EchoGate {
 mod tests {
     use super::*;
 
+    fn pcm_bytes(sample: i16, count: usize) -> Vec<u8> {
+        let mut out = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            out.extend_from_slice(&sample.to_le_bytes());
+        }
+        out
+    }
+
     #[test]
     fn queued_playback_and_tail_expire_cleanly() {
         let t0 = Instant::now();
         let mut gate = EchoGate::default();
-        gate.speaker_at(&[0; 2400], t0); // 100 ms silence
-        gate.speaker_at(&[1024; 4800], t0); // 200 ms audible (100..300 ms)
-        assert!(gate.microphone_at(&[512; 320], t0));
-        assert!(!gate.microphone_at(&[512; 320], t0 + Duration::from_millis(110)));
-        assert!(!gate.allows_activity_at(t0 + Duration::from_millis(440)));
-        assert!(gate.microphone_at(&[512; 320], t0 + Duration::from_millis(455)));
-        assert!(gate.allows_activity_at(t0 + Duration::from_millis(455)));
+        gate.speaker_pcm16_24k_cursor(&pcm_bytes(0, 2400)); // 0..2400 silent
+        gate.speaker_pcm16_24k_cursor(&pcm_bytes(1024, 4800)); // 2400..7200 audible
+        let quiet = vec![512.0 / 32767.0; 320];
+        assert!(gate.allow_mic_f32_cursor_at(&quiet, 100, t0));
+        assert!(!gate.allow_mic_f32_cursor_at(&quiet, 2500, t0));
+        // Chunk finishes consuming 7200 at t0: tail holds for 150 ms, expires by t0 + 160 ms.
+        assert!(!gate.allows_activity_at(7200, t0));
+        assert!(!gate.allows_activity_at(7200, t0 + Duration::from_millis(100)));
+        assert!(gate.allow_mic_f32_cursor_at(&quiet, 7200, t0 + Duration::from_millis(160)));
+        assert!(gate.allows_activity_at(7200, t0 + Duration::from_millis(160)));
     }
 
     #[test]
     fn barge_in_passes_above_power_threshold() {
         let t0 = Instant::now();
         let mut gate = EchoGate::default();
-        gate.speaker_at(&[1000; 4800], t0);
-        // 1200^2 = 1.44M < 2.25M -> blocked
-        assert!(!gate.microphone_at(&[1200; 320], t0 + Duration::from_millis(10)));
-        // 1600^2 = 2.56M > 2.25M -> allowed (barge-in)
-        assert!(gate.microphone_at(&[1600; 320], t0 + Duration::from_millis(10)));
+        gate.speaker_pcm16_24k_cursor(&pcm_bytes(1000, 4800));
+        let low = vec![1200.0 / 32767.0; 320]; // 1.44M < 2.25M -> blocked
+        let loud = vec![1600.0 / 32767.0; 320]; // 2.56M > 2.25M -> allowed
+        assert!(!gate.allow_mic_f32_cursor_at(&low, 100, t0));
+        assert!(gate.allow_mic_f32_cursor_at(&loud, 100, t0));
     }
 
     #[test]
     fn speaker_playback_queue_stays_bounded() {
         let t0 = Instant::now();
         let mut gate = EchoGate::default();
+        let chunk = pcm_bytes(1024, 480);
         for _ in 0..(MAX_CHUNKS + 40) {
-            gate.speaker_at(&[1024; 480], t0);
+            gate.speaker_pcm16_24k_cursor(&chunk);
         }
-        assert!(gate.playback.len() <= MAX_CHUNKS);
-        assert!(!gate.allows_activity_at(t0));
+        assert!(gate.cursor_chunks.len() <= MAX_CHUNKS);
+        assert!(!gate.allows_activity_at(0, t0));
     }
 
     #[test]
     fn interrupted_clears_echo_suppression_immediately() {
         let t0 = Instant::now();
         let mut gate = EchoGate::default();
-        gate.speaker_at(&[2000; 4800], t0);
-        assert!(!gate.microphone_at(&[512; 320], t0 + Duration::from_millis(20)));
+        gate.speaker_pcm16_24k_cursor(&pcm_bytes(2000, 4800));
+        let quiet = vec![512.0 / 32767.0; 320];
+        assert!(!gate.allow_mic_f32_cursor_at(&quiet, 100, t0));
         gate.interrupted();
-        assert!(gate.microphone_at(&[512; 320], t0 + Duration::from_millis(25)));
+        assert!(gate.allow_mic_f32_cursor_at(&quiet, 0, t0));
     }
 }

@@ -108,6 +108,23 @@ export interface IntegrationInfo {
   configured: boolean;
 }
 
+export interface ControlCenterSnapshot {
+  wifiAvailable: boolean;
+  wifiOn: boolean;
+  wifiSsid?: string | null;
+  bluetoothAvailable: boolean;
+  bluetoothOn: boolean;
+  flightMode: boolean;
+  hotspotAvailable: boolean;
+  hotspotOn: boolean;
+  hotspotClients: number;
+  hotspotError?: string | null;
+  displayMode: "internal" | "clone" | "extend" | "external" | "unknown";
+  monitorCount: number;
+  volume?: number | null;
+  brightness?: number | null;
+}
+
 export interface Settings {
   soundEnabled: boolean;
   soundVolume: number;
@@ -221,6 +238,13 @@ export interface Settings {
   desktopControl: DesktopControlSettings;
   /** First-run setup walkthrough completed. */
   onboardingCompleted?: boolean;
+  controlCenterEnabled?: boolean;
+  /** DeskDive-style shared single model mode across Chat, Standard Voice & PC Control. */
+  useSingleModel?: boolean;
+  /** OpenUltron-style one-shot PC health scan 3 s after launch. */
+  startupScanEnabled?: boolean;
+  /** Speak startup scan summary aloud when Voice output is enabled. */
+  startupScanSpeak?: boolean;
 }
 
 export interface DesktopControlSettings {
@@ -228,13 +252,15 @@ export interface DesktopControlSettings {
   mode: "auto" | "balanced" | "strict";
   excludeCoucouWindows: boolean;
   maxSteps: number;
+  calmPacing?: boolean;
 }
 
 export const DEFAULT_DESKTOP_CONTROL_SETTINGS: DesktopControlSettings = {
   enabled: false,
-  mode: "balanced",
+  mode: "auto",
   excludeCoucouWindows: true,
   maxSteps: 12,
+  calmPacing: true,
 };
 
 export interface CaptureSettings {
@@ -398,6 +424,10 @@ export const DEFAULT_SETTINGS: Settings = {
   controlModel: "",
   desktopControl: { ...DEFAULT_DESKTOP_CONTROL_SETTINGS },
   onboardingCompleted: false,
+  controlCenterEnabled: true,
+  useSingleModel: true,
+  startupScanEnabled: true,
+  startupScanSpeak: false,
 };
 
 type Listener = () => void;

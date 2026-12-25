@@ -144,9 +144,21 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
       250,
     );
     page.append(label(t("Voice brain model")));
-    page.append(
-      card(
-        rolesBannerBox,
+    const perRoleBox = h("div", { style: "display:flex;flex-direction:column;gap:0" });
+    const drawPerRole = () => {
+      clear(perRoleBox);
+      if (bootSettings?.useSingleModel !== false) {
+        perRoleBox.append(
+          divider(),
+          h("div", {
+            class: "hub-note",
+            style: "padding:10px 14px",
+            text: t("Sharing your Chat model across Voice and Computer & MCP. Turn off the switch above to pick separate models per role."),
+          }),
+        );
+        return;
+      }
+      perRoleBox.append(
         divider(),
         row(
           t("Voice provider"),
@@ -164,14 +176,75 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
           t("Search and pick a dedicated model for Voice, or leave empty to follow Chat."),
           voiceModelPicker,
         ),
+      );
+    };
+    drawPerRole();
+    page.append(
+      card(
+        rolesBannerBox,
+        divider(),
+        row(
+          t("Use one shared model everywhere"),
+          t("Use the same active Chat model for Standard Voice and Computer & MCP (like DeskDive)."),
+          toggle(bootSettings.useSingleModel !== false, (on) => {
+            if (!bootSettings) return;
+            bootSettings = { ...bootSettings, useSingleModel: on };
+            void Bridge.saveSettings(bootSettings).then(() => {
+              drawPerRole();
+              refreshVoiceBanner();
+            });
+          }),
+        ),
+        perRoleBox,
+      ),
+    );
+    page.append(
+      card(
+        row(
+          t("Voice ID (speaker filter)"),
+          t("Train your voice offline so background voices and TV never trigger commands."),
+          button(t("Open Voice ID…"), () => ctx.navigate("voiceId"), "", true),
+        ),
       ),
     );
   }
 
   // ── Voice Transport & Bidirectional Live ──
   page.append(label(t("Voice transport & Live API")));
+  const activeProvDef = providerDef(activeChatProvider);
+  const autoPresetMsg = h("div", { class: "hub-note", style: "padding:4px 14px 8px;color:#34d399;display:none" });
+  const autoPresetLabel = activeChatProvider === "google"
+    ? t("Use Gemini Live (Google)")
+    : activeChatProvider === "openai"
+      ? t("Use OpenAI Realtime")
+      : t("Auto-configure for {name}", { name: activeProvDef.name });
+  const autoPresetBtn = button(autoPresetLabel, () => {
+    void FlowBridge.voiceApplyRecommended(activeChatProvider).then((res) => {
+      if (!res) return;
+      autoPresetMsg.style.display = "";
+      autoPresetMsg.textContent = res.message;
+      window.setTimeout(() => ctx.navigate("voice"), 650);
+    });
+  }, "primary", true);
+
+  const hybridActive = transport === "live"
+    && bootSettings?.useSingleModel === false
+    && Boolean(bootSettings?.controlProvider || bootSettings?.controlModel);
+  const modeHint = transport === "live"
+    ? (hybridActive
+      ? t("Hybrid Split active: Live handles fluent voice & quick actions, and delegates complex GUI tasks to your Computer & MCP model.")
+      : t("Unified Live active: one WebSocket powers fluent voice, capped JPEG vision and desktop actions (DeskDive style)."))
+    : t("Standard mode: STT → Brain → TTS (best for Claude, OpenRouter, Ollama & local models).");
+
   const liveCard = card(
     routeNote,
+    divider(),
+    row(
+      t("One-click provider preset"),
+      modeHint,
+      autoPresetBtn,
+    ),
+    autoPresetMsg,
     divider(),
     row(
       t("Voice engine mode"),
@@ -362,7 +435,7 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
     void ctx.setPrefs((p) => (p.voiceModelUnloadMinutes = mins));
   });
 
-  const localSttReady = status.models.parakeet.state === "ready" || status.models.whisperBase?.state === "ready" || status.models.whisperSmall?.state === "ready";
+  const localSttReady = status.models.kws?.state === "ready" || status.models.parakeet.state === "ready" || status.models.whisperBase?.state === "ready" || status.models.whisperSmall?.state === "ready";
   page.append(label(t("Listening")));
   const main = card(
     row(t("Listen for « Wake Phrase »"), t("Requires a local offline model (Parakeet/Whisper) and Standard mode for privacy."),
@@ -399,8 +472,39 @@ export async function voicePage(page: HTMLElement, ctx: HubContext) {
     divider(),
     row(t("Auto-unload model after (minutes)"), t("Frees RAM after inactivity when Keep voice model in memory is off."), unloadInput),
   );
-  if (prefs.voice && transport === "live" && localSttReady) {
-    main.append(h("div", { class: "hub-note", text: t("Local wake listening is active: saying your wake phrase starts a Bidirectional Live session.") }));
+  if (prefs.voice && transport === "live") {
+    const instantLiveBtn = button(t("Switch to Instant Live (Recommended)"), () => {
+      void (async () => {
+        await ctx.setPrefs((p) => {
+          p.voice = false;
+          p.liveScreenShare = true;
+          p.voiceIdEnabled = false;
+        });
+        const fresh = (await Bridge.boot())?.settings ?? bootSettings;
+        if (fresh) {
+          await Bridge.saveSettings({
+            ...fresh,
+            startupScanSpeak: false,
+            desktopControl: {
+              ...fresh.desktopControl,
+              excludeCoucouWindows: true,
+            },
+          });
+        }
+        ctx.navigate("voice");
+      })();
+    }, "primary", true);
+    main.append(
+      h("div", {
+        class: "hub-warn",
+        style: "display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap",
+      },
+        h("span", {
+          text: t("Always-on Whisper wake is running alongside Live mode, which adds noise hallucinations and delays responses. Press ● directly for instant Live audio instead."),
+        }),
+        instantLiveBtn,
+      ),
+    );
   } else if (prefs.voice && !(status.hasVoiceKey ?? status.hasClaudeKey) && transport !== "live") {
     main.append(h("div", { class: "hub-warn", text: t("Add an AI provider key or connect Ollama in Notch → Chat.") }));
   } else if (prefs.voice && !localSttReady) {

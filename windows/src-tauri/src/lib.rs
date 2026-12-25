@@ -12,6 +12,7 @@ mod cli_relay;
 mod clipboard;
 mod codex_plan;
 mod config_file;
+mod control_center;
 mod desktop;
 mod desktop_control;
 mod devices;
@@ -1106,6 +1107,18 @@ pub fn run() {
             focus::engine::stopwatch_toggle,
             focus::engine::stopwatch_reset,
             devices::bluetooth::bluetooth_devices,
+            system::doctor::system_doctor,
+            system::care::startup_scan_now,
+            system::care::pc_care_top_processes,
+            system::care::pc_care_startup_apps,
+            system::care::pc_care_temp_size_mb,
+            system::care::pc_care_clean_temp,
+            system::care::pc_care_close_process,
+            speech::speaker_id::voice_id_status,
+            speech::speaker_id::voice_id_download_model,
+            speech::speaker_id::voice_id_record_sample,
+            speech::speaker_id::voice_id_test_sample,
+            speech::speaker_id::voice_id_reset,
             notifications::win_toast::notification_list,
             notifications::win_toast::toast_listener_status,
             environment::weather::weather_fetch,
@@ -1180,10 +1193,19 @@ pub fn run() {
             voice::voice_session_stop,
             voice::voice_toggle_mute,
             voice::router::voice_route_info,
+            voice::router::voice_apply_recommended,
             desktop_control::desktop_control_abort,
             desktop_control::desktop_control_reset,
             desktop_control::desktop_control_confirm,
             desktop_control::desktop_control_snapshot,
+            control_center::cc_snapshot,
+            control_center::cc_set_wifi,
+            control_center::cc_set_bluetooth,
+            control_center::cc_set_flight_mode,
+            control_center::cc_set_hotspot,
+            control_center::cc_set_projection,
+            control_center::cc_open_settings,
+            control_center::cc_lock_pc,
             mcp::mcp_config_json,
             update::update_status,
             update::update_set_consent,
@@ -1259,6 +1281,18 @@ pub fn run() {
             update::start(handle.clone());
             usage::antigravity::start_poller(handle.clone());
             system::stats::start_poller(handle.clone());
+            if loaded.startup_scan_enabled {
+                let scan_handle = handle.clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+                    let report = tauri::async_runtime::spawn_blocking(system::care::build_startup_scan)
+                        .await
+                        .ok();
+                    if let Some(r) = report {
+                        let _ = scan_handle.emit("startup-scan", &r);
+                    }
+                });
+            }
             if loaded.autostart {
                 // Login items written before 0.5 start Coucou without --autostart:
                 // writing it again adds it, so the window stays hidden at login.

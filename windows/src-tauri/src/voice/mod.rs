@@ -101,14 +101,13 @@ pub fn has_any_brain(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether always-on Wake Voice can run (Privacy Guard: requires local STT).
-/// In Bidirectional Live mode, local STT listens only for the wake phrase and hands off to Live when heard.
+/// Whether always-on Wake Voice can run (Privacy Guard: requires local STT or KWS).
+/// In Bidirectional Live mode, local KWS/STT listens only for the wake phrase and hands off to Live when heard.
 pub fn wake_requirements_met(app: &AppHandle) -> bool {
     let is_live = crate::flow::get(app)
         .is_some_and(|f| f.store.lock().unwrap().prefs.voice_transport == "live");
-    speech::is_local_backend()
-        && speech::is_ready()
-        && (has_any_brain(app) || (is_live && live::is_ready(app)))
+    let has_local_wake = speech::kws::is_present() || (speech::is_local_backend() && speech::is_ready());
+    has_local_wake && (has_any_brain(app) || (is_live && live::is_ready(app)))
 }
 
 /// Whether on-demand Voice Chat can run (supports local OR cloud BYOK STT, and standard OR Live transport).
@@ -133,16 +132,25 @@ pub fn sync(app: &AppHandle) {
     match (wanted && wake_requirements_met(app), running.is_some()) {
         (true, false) => {
             let stop = Arc::new(AtomicBool::new(false));
+            let paused = Arc::new(AtomicBool::new(false));
+            let muted = Arc::new(AtomicBool::new(false));
             let app2 = app.clone();
             let stop2 = stop.clone();
-            std::thread::Builder::new().name("coucou-voice".into()).spawn(move || run(app2, stop2, false)).ok();
-            *running = Some(Running {
-                stop,
-                paused: Arc::new(AtomicBool::new(false)),
-                muted: Arc::new(AtomicBool::new(false)),
+            let paused2 = paused.clone();
+            let muted2 = muted.clone();
+            std::thread::Builder::new()
+                .name("coucou-voice".into())
+                .spawn(move || run(app2, stop2, paused2, muted2, false))
+                .ok();
+            *running = Some(Running { stop, paused, muted });
+            if !speech::kws::is_present() {
+                speech::preload();
+            }
+            crate::log::line(if speech::kws::is_present() {
+                "voice: « Wake Phrase » listening (KWS)"
+            } else {
+                "voice: « Wake Phrase » listening (ASR fallback)"
             });
-            speech::preload();
-            crate::log::line("voice: « Wake Phrase » listening");
         }
         _ if wanted && running.is_none() && !wake_requirements_met(app) => {
             let is_live = crate::flow::get(app)
@@ -333,7 +341,7 @@ fn start_push_chat(app: &AppHandle) -> bool {
             if is_live {
                 live::run(app2.clone(), stop2, paused2, muted2);
             } else {
-                run(app2.clone(), stop2, true);
+                run(app2.clone(), stop2, paused2, muted2, true);
             }
             *PUSH_CHAT.lock().unwrap() = None;
             emit_session_state(&app2);
@@ -391,6 +399,8 @@ pub fn voice_session_pause(app: AppHandle) -> bool {
     };
     if updated {
         crate::desktop_control::guard::abort();
+        stop_speech(&app);
+        clear_bands(&app);
         let pc_armed = is_pc_armed(&app);
         show(&app, Some(VoiceView {
             phase: "paused".into(),
@@ -450,6 +460,10 @@ pub fn voice_toggle_mute(app: AppHandle) -> bool {
         }
     };
     if let Some(muted) = now_muted {
+        if muted {
+            stop_speech(&app);
+            clear_bands(&app);
+        }
         let pc_armed = is_pc_armed(&app);
         let paused = is_session_paused();
         show(&app, Some(VoiceView {
@@ -478,6 +492,8 @@ pub fn voice_session_stop(app: AppHandle) {
         r.stop.store(true, Ordering::Relaxed);
     }
     crate::desktop_control::guard::abort();
+    stop_speech(&app);
+    clear_bands(&app);
     show(&app, None);
     emit_session_state(&app);
 }
@@ -521,6 +537,17 @@ enum Mode {
     FollowUp { until: Instant },
 }
 
+/// Calibrates the Voice ID cosine threshold for short wake-word clips
+/// (< 1.2 s = 19,200 samples @ 16 kHz) which naturally score lower on CAM++
+/// than 3 s enrollment clips.
+pub(crate) fn effective_voice_id_threshold(base_threshold: f32, sample_count: usize) -> f32 {
+    if sample_count < (speech::SAMPLE_RATE as usize * 12) / 10 {
+        (base_threshold - 0.14).max(0.32)
+    } else {
+        base_threshold
+    }
+}
+
 fn rms_energy(samples: &[f32]) -> f32 {
     if samples.is_empty() {
         return 0.0;
@@ -529,7 +556,117 @@ fn rms_energy(samples: &[f32]) -> f32 {
     (sum_sq / samples.len() as f64).sqrt() as f32
 }
 
-fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
+pub fn clear_bands(app: &AppHandle) {
+    let _ = app.emit_to(pill::LABEL, "pill-bands", [0.0f32; 9]);
+    if crate::desktop::is_on_desktop(app) {
+        let _ = app.emit_to(crate::desktop::LABEL, "pill-bands", [0.0f32; 9]);
+    }
+}
+
+/// Immediately cancels active TTS / ElevenLabs playback and unblocks `speak()`.
+pub fn stop_speech(app: &AppHandle) {
+    let _ = app.emit_to(pill::LABEL, "voice-stop-speech", ());
+    drain_pending_waiters();
+}
+
+fn drain_pending_waiters() {
+    let mut map = pending().lock().unwrap();
+    for (_, tx) in map.drain() {
+        let _ = tx.send(String::new());
+    }
+}
+
+/// Ultra-lightweight streaming KWS wake loop (~5 MB on disk, ~25 MB RAM, < 1% CPU).
+/// Never runs Whisper Base or Parakeet during wake listening.
+fn run_kws_wake(
+    app: AppHandle,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    mut capture: audio::Capture,
+    rx: mpsc::Receiver<Vec<f32>>,
+) {
+    let mut spotter: Option<(String, u32, speech::kws::Spotter)> = None;
+    let mut last_trigger = Instant::now() - Duration::from_secs(5);
+    let mut last_err_phrase = String::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        let chunk = match rx.recv_timeout(Duration::from_millis(120)) {
+            Ok(c) => c,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        if paused.load(Ordering::Relaxed)
+            || muted.load(Ordering::Relaxed)
+            || pill::dictating(&app)
+            || crate::notes::is_recording(&app)
+            || push_chat_active()
+        {
+            if let Some((_, _, sp)) = spotter.as_mut() {
+                sp.reset();
+            }
+            while rx.try_recv().is_ok() {}
+            continue;
+        }
+        let (wake_phrase, wake_sens) = crate::flow::get(&app)
+            .map(|f| {
+                let p = &f.store.lock().unwrap().prefs;
+                (p.wake_phrase.clone(), p.wake_sensitivity)
+            })
+            .unwrap_or_else(|| ("Minerva".into(), 0.7));
+        let sens_bucket = (wake_sens.clamp(0.1, 1.0) * 20.0).round() as u32;
+        let needs_reload = spotter
+            .as_ref()
+            .is_none_or(|(p, sb, _)| p != &wake_phrase || *sb != sens_bucket);
+        if needs_reload {
+            match speech::kws::Spotter::create(&wake_phrase, wake_sens) {
+                Ok(sp) => {
+                    last_err_phrase.clear();
+                    spotter = Some((wake_phrase.clone(), sens_bucket, sp));
+                }
+                Err(err) => {
+                    if last_err_phrase != wake_phrase {
+                        last_err_phrase = wake_phrase.clone();
+                        crate::log::line(format!("voice kws: unavailable ({err})"));
+                    }
+                    std::thread::sleep(Duration::from_millis(250));
+                    continue;
+                }
+            }
+        }
+        let Some((_, _, sp)) = spotter.as_mut() else { continue };
+        let mut batch = chunk;
+        while let Ok(more) = rx.try_recv() {
+            batch.extend_from_slice(&more);
+        }
+        if let Some(kw) = sp.feed(&batch) {
+            if last_trigger.elapsed() < Duration::from_secs(2) {
+                continue;
+            }
+            last_trigger = Instant::now();
+            crate::log::line(format!("voice: « {wake_phrase} » heard (kws=true, kw=« {kw} »)"));
+            let _ = app.emit(
+                "coucou://wake-word-detected",
+                json!({ "phrase": wake_phrase, "heard": kw }),
+            );
+            let app_live = app.clone();
+            std::thread::spawn(move || {
+                if !push_chat_active() {
+                    voice_chat_toggle(app_live);
+                }
+            });
+        }
+    }
+    capture.stop();
+}
+
+fn run(
+    app: AppHandle,
+    stop: Arc<AtomicBool>,
+    paused: Arc<AtomicBool>,
+    muted: Arc<AtomicBool>,
+    push_once: bool,
+) {
     let mic = crate::flow::get(&app).map(|f| f.store.lock().unwrap().prefs.mic.clone()).unwrap_or_default();
     let (tx, rx) = mpsc::channel::<Vec<f32>>();
     let capture = audio::Capture::start(audio::Source::Mic(if mic.is_empty() { None } else { Some(mic) }), move |s| {
@@ -552,6 +689,16 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
         })
         .unwrap_or_else(|| Duration::from_secs(300));
     let mut vad = wake::Vad::default();
+    if !push_once && speech::kws::is_present() {
+        run_kws_wake(app, stop, paused, muted, capture, rx);
+        return;
+    }
+    if !push_once {
+        let wp = crate::flow::get(&app)
+            .map(|f| f.store.lock().unwrap().prefs.wake_phrase.clone())
+            .unwrap_or_else(|| "Minerva".into());
+        speech::set_wake_force_english(wake::is_latin_phrase(&wp));
+    }
     let mut mode = if push_once {
         show(&app, Some(view_for(&app, "listening", String::new(), String::new())));
         vad.hangover = 25;
@@ -567,19 +714,34 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
 
     // Separate transcription worker so WASAPI audio chunks are ALWAYS drained immediately
     // without causing "audio: A buffer underrun or overrun occurred." during Parakeet decode.
+    // Carries the audio segment alongside text ONLY when Voice ID is enabled & enrolled
+    // (zero extra RAM allocation when Voice ID is off).
     let (seg_tx, seg_rx) = mpsc::sync_channel::<Vec<f32>>(3);
-    let (txt_tx, txt_rx) = mpsc::channel::<String>();
+    let (txt_tx, txt_rx) = mpsc::channel::<(String, Option<Vec<f32>>)>();
     let stop_worker = stop.clone();
+    let paused_worker = paused.clone();
+    let muted_worker = muted.clone();
+    let app_worker = app.clone();
     std::thread::Builder::new()
         .name("coucou-voice-asr".into())
         .spawn(move || {
             while !stop_worker.load(Ordering::Relaxed) {
                 match seg_rx.recv_timeout(Duration::from_millis(250)) {
                     Ok(segment) => {
+                        if paused_worker.load(Ordering::Relaxed) || muted_worker.load(Ordering::Relaxed) {
+                            continue;
+                        }
                         if let Some(t) = speech::transcribe(&segment) {
+                            if paused_worker.load(Ordering::Relaxed) || muted_worker.load(Ordering::Relaxed) {
+                                continue;
+                            }
                             let text = t.text.trim().to_string();
                             if !text.is_empty() {
-                                let _ = txt_tx.send(text);
+                                let vid_on = crate::flow::get(&app_worker)
+                                    .is_some_and(|f| f.store.lock().unwrap().prefs.voice_id_enabled)
+                                    && crate::speech::speaker_id::is_enrolled();
+                                let audio_opt = if vid_on { Some(segment) } else { None };
+                                let _ = txt_tx.send((text, audio_opt));
                             }
                         }
                     }
@@ -590,8 +752,10 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
         })
         .ok();
 
+    let mut was_silenced = false;
     while !stop.load(Ordering::Relaxed) {
-        let asking = matches!(mode, Mode::Command { .. } | Mode::FollowUp { .. });
+        let silenced = paused.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed);
+        let asking = !silenced && matches!(mode, Mode::Command { .. } | Mode::FollowUp { .. });
         if asking && hush.is_none() {
             hush = crate::flow::hush::hush(quiet());
         } else if !asking {
@@ -602,6 +766,21 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
             Err(mpsc::RecvTimeoutError::Timeout) => None,
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
+        if silenced {
+            if !was_silenced {
+                was_silenced = true;
+                vad.reset();
+                clear_bands(&app);
+            }
+            // Keep draining WASAPI so buffers never overrun while paused or muted.
+            drop(chunk);
+            while rx.try_recv().is_ok() {}
+            while txt_rx.try_recv().is_ok() {}
+            // Keep session timeout ticking only when paused/muted doesn't leak audio.
+            hide_at = None;
+            continue;
+        }
+        was_silenced = false;
         let now = Instant::now();
         if hide_at.is_some_and(|t| now > t) {
             hide_at = None;
@@ -651,14 +830,48 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
                 }
             }
         }
-        while let Ok(heard) = txt_rx.try_recv() {
-            let wake_phrase = crate::flow::get(&app)
-                .map(|f| f.store.lock().unwrap().prefs.wake_phrase.clone())
-                .unwrap_or_else(|| "Minerva".into());
+        while let Ok((heard, seg_opt)) = txt_rx.try_recv() {
+            let (wake_phrase, vid_on, vid_threshold) = crate::flow::get(&app)
+                .map(|f| {
+                    let p = &f.store.lock().unwrap().prefs;
+                    (p.wake_phrase.clone(), p.voice_id_enabled, p.voice_id_threshold)
+                })
+                .unwrap_or_else(|| ("Minerva".into(), false, 0.50));
+            if !push_once {
+                speech::set_wake_force_english(wake::is_latin_phrase(&wake_phrase));
+            }
+            let verify_speaker = |audio_opt: &Option<Vec<f32>>| -> bool {
+                if !vid_on {
+                    return true;
+                }
+                let Some(samples) = audio_opt.as_deref() else {
+                    return true;
+                };
+                let eff_threshold = effective_voice_id_threshold(vid_threshold, samples.len());
+                match crate::speech::speaker_id::verify_audio(samples, eff_threshold) {
+                    Some((true, score)) => {
+                        let _ = app.emit("coucou://voice-id-event", json!({ "matched": true, "score": score }));
+                        true
+                    }
+                    Some((false, score)) => {
+                        let secs = samples.len() as f32 / speech::SAMPLE_RATE as f32;
+                        crate::log::line(format!(
+                            "voice: ignored speaker mismatch (score={score:.2} < {eff_threshold:.2}, base={vid_threshold:.2}, dur={secs:.2}s)"
+                        ));
+                        let _ = app.emit("coucou://voice-id-event", json!({ "matched": false, "score": score }));
+                        false
+                    }
+                    None => true,
+                }
+            };
             let question = match &mut mode {
                 Mode::Wake => match wake::after_wake_phrase(&heard, &wake_phrase) {
                     Some(rest) => {
-                        crate::log::line(format!("voice: « {wake_phrase} » heard"));
+                        // Optimization: run CAM++ ONLY after wake phrase text matches (0 CPU on ambient speech).
+                        if !verify_speaker(&seg_opt) {
+                            continue;
+                        }
+                        crate::log::line(format!("voice: « {wake_phrase} » heard (match=true, raw=« {heard} »)"));
                         let _ = app.emit(
                             "coucou://wake-word-detected",
                             json!({ "phrase": wake_phrase, "heard": heard }),
@@ -690,15 +903,23 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
                         }
                     }
                     None => {
-                        crate::log::line(format!("voice: wake heard « {heard} » (waiting for « {wake_phrase} »)"));
+                        crate::log::line(format!("voice: wake heard « {heard} » (match=false, waiting for « {wake_phrase} »)"));
                         None
                     }
                 },
                 Mode::Command { text, .. } => {
+                    if !verify_speaker(&seg_opt) {
+                        continue;
+                    }
                     let full = format!("{text} {heard}").trim().to_string();
                     Some(full)
                 }
-                Mode::FollowUp { .. } => Some(heard),
+                Mode::FollowUp { .. } => {
+                    if !verify_speaker(&seg_opt) {
+                        continue;
+                    }
+                    Some(heard)
+                }
             };
             let Some(question) = question else { continue };
             mode = if push_once {
@@ -709,6 +930,12 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
             vad.hangover = if push_once { 25 } else { 15 };
             show(&app, Some(view_for(&app, "thinking", question.clone(), String::new())));
             let reply = brain.respond(&app, &question);
+            if paused.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                vad.reset();
+                while rx.try_recv().is_ok() {}
+                while txt_rx.try_recv().is_ok() {}
+                continue;
+            }
             let answer = reply.as_ref().map(|r| r.text.clone()).unwrap_or_default();
             if answer.is_empty() {
                 let done = reply.as_ref().is_some_and(|r| r.acted);
@@ -739,6 +966,9 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
             vad.reset();
             while rx.try_recv().is_ok() {}
             while txt_rx.try_recv().is_ok() {}
+            if paused.load(Ordering::Relaxed) || muted.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                continue;
+            }
             if push_once {
                 // Keep Voice Chat listening continuously until the user toggles it off or the inactivity limit elapses.
                 mode = Mode::FollowUp { until: Instant::now() + session_timeout };
@@ -754,6 +984,9 @@ fn run(app: AppHandle, stop: Arc<AtomicBool>, push_once: bool) {
         }
     }
     capture.stop();
+    if !push_once {
+        speech::set_wake_force_english(false);
+    }
     show(&app, None);
 }
 
@@ -915,7 +1148,53 @@ pub fn run_tool(app: &AppHandle, name: &str, input: &Value) -> (String, bool) {
         }
         "desktop_ui_tree" => crate::desktop_control::tool_ui_tree(),
         "desktop_screenshot" => crate::desktop_control::tool_screenshot(app),
+        "inspect" | "desktop_inspect" => {
+            let (out, _, acted) = crate::desktop_control::tool_inspect(app);
+            (out, acted)
+        }
+        "click" => {
+            let mut m = input.clone();
+            if let Some(obj) = m.as_object_mut() {
+                let kind = match (obj.get("button").and_then(Value::as_str), obj.get("count").and_then(Value::as_u64)) {
+                    (Some("right"), _) => "right_click",
+                    (_, Some(n)) if n >= 2 => "double_click",
+                    _ => "click",
+                };
+                obj.insert("kind".into(), json!(kind));
+            }
+            crate::desktop_control::tool_action(app, &m)
+        }
+        "type" => {
+            let mut m = input.clone();
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("kind".into(), json!("type"));
+            }
+            crate::desktop_control::tool_action(app, &m)
+        }
+        "key" => {
+            let mut m = input.clone();
+            if let Some(obj) = m.as_object_mut() {
+                if !obj.contains_key("keys") {
+                    if let Some(chord) = obj.get("chord").cloned() {
+                        obj.insert("keys".into(), chord);
+                    }
+                }
+                obj.insert("kind".into(), json!("hotkey"));
+            }
+            crate::desktop_control::tool_action(app, &m)
+        }
+        "scroll" => {
+            let mut m = input.clone();
+            if let Some(obj) = m.as_object_mut() {
+                obj.insert("kind".into(), json!("scroll"));
+            }
+            crate::desktop_control::tool_action(app, &m)
+        }
         "desktop_action" => crate::desktop_control::tool_action(app, input),
+        "pc_status" => {
+            let report = crate::system::care::build_startup_scan();
+            (serde_json::to_string(&report).unwrap_or_else(|_| report.summary), false)
+        }
         "service_info" => (ask_island(app, "info", json!({})).unwrap_or_else(|| "no data".into()), false),
         "music" => music(app, input),
         "open_app" => open_app(input["name"].as_str().unwrap_or("")),
@@ -1093,6 +1372,25 @@ fn find_app(wanted: &str) -> Option<(String, Box<dyn FnOnce()>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn voice_id_relaxes_threshold_for_short_wake_clips() {
+        // 0.8 s clip @ 16 kHz (e.g. saying "JARVIS")
+        assert!((effective_voice_id_threshold(0.50, 12_800) - 0.36).abs() < 1e-4);
+        // Never drops below 0.32 floor
+        assert!((effective_voice_id_threshold(0.40, 10_000) - 0.32).abs() < 1e-4);
+        // Normal >= 1.2 s utterance keeps exact user threshold
+        assert!((effective_voice_id_threshold(0.50, 19_200) - 0.50).abs() < 1e-4);
+        assert!((effective_voice_id_threshold(0.50, 32_000) - 0.50).abs() < 1e-4);
+    }
+
+    #[test]
+    fn drain_pending_waiters_unblocks_speech_wait() {
+        let (tx, rx) = mpsc::channel();
+        pending().lock().unwrap().insert(999_999, tx);
+        drain_pending_waiters();
+        assert_eq!(rx.try_recv().ok().as_deref(), Some(""));
+    }
 
     #[test]
     fn base64_matches_the_standard() {

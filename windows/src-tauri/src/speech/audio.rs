@@ -20,59 +20,76 @@ use crate::flow::logic::bands;
 
 // ── Resampling ────────────────────────────────────────────────────────────────
 
-/// Any rate → 16 kHz, with a windowed-sinc filter (32 taps): clean enough for
-/// speech, and a few hundred thousand multiplications a second.
-pub struct Resampler {
-    /// Input samples per output sample.
-    step: f64,
-    /// Position of the next output sample, in input samples from `buf[0]`.
-    pos: f64,
-    buf: Vec<f32>,
-    cutoff: f64,
+/// Exact mono sample packet length emitted for 20 ms @ 16 kHz (matches DeskDive).
+pub const PACKET_SAMPLES_16K: usize = 320;
+
+/// Average the area covered by each output sample. Measuring both sample
+/// periods in integer ticks keeps fractional ratios exact across callbacks
+/// with zero trigonometry and zero heap allocations (ported from DeskDive).
+pub struct Converter {
+    input_hz: u32,
+    output_hz: u32,
+    remaining: u32,
+    sum: f64,
 }
 
-const HALF_TAPS: isize = 16;
+impl Converter {
+    pub fn new(input_hz: u32, output_hz: u32) -> Self {
+        let input_hz = input_hz.max(1);
+        let output_hz = output_hz.max(1);
+        Self {
+            input_hz,
+            output_hz,
+            remaining: input_hz,
+            sum: 0.0,
+        }
+    }
 
+    #[inline]
+    pub fn push(&mut self, value: f32, mut emit: impl FnMut(f32)) {
+        let mut ticks = self.output_hz;
+        while ticks > 0 {
+            let step = self.remaining.min(ticks);
+            self.sum += f64::from(value) * f64::from(step);
+            self.remaining -= step;
+            ticks -= step;
+            if self.remaining == 0 {
+                emit((self.sum / f64::from(self.input_hz)) as f32);
+                self.sum = 0.0;
+                self.remaining = self.input_hz;
+            }
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.remaining = self.input_hz;
+        self.sum = 0.0;
+    }
+}
+
+/// Any rate → 16 kHz, backed by the zero-alloc integer area-average `Converter`.
+#[cfg(test)]
+pub struct Resampler {
+    converter: Converter,
+    passthrough: bool,
+}
+
+#[cfg(test)]
 impl Resampler {
     pub fn new(input_rate: u32) -> Self {
-        let step = input_rate as f64 / SAMPLE_RATE as f64;
-        Self { step, pos: HALF_TAPS as f64, buf: vec![0.0; HALF_TAPS as usize], cutoff: (1.0 / step).min(1.0) * 0.92 }
+        Self {
+            converter: Converter::new(input_rate, SAMPLE_RATE),
+            passthrough: input_rate == SAMPLE_RATE,
+        }
     }
 
     pub fn process(&mut self, input: &[f32], out: &mut Vec<f32>) {
-        if (self.step - 1.0).abs() < 1e-9 {
+        if self.passthrough {
             out.extend_from_slice(input);
             return;
         }
-        self.buf.extend_from_slice(input);
-        let fc = self.cutoff;
-        while self.pos + (HALF_TAPS as f64) < self.buf.len() as f64 {
-            let centre = self.pos.floor() as isize;
-            let frac = self.pos - centre as f64;
-            let mut acc = 0.0f64;
-            let mut norm = 0.0f64;
-            for k in (-HALF_TAPS + 1)..=HALF_TAPS {
-                let idx = centre + k;
-                if idx < 0 || idx as usize >= self.buf.len() {
-                    continue;
-                }
-                let x = k as f64 - frac;
-                let sinc = if x.abs() < 1e-9 { 1.0 } else { (std::f64::consts::PI * x * fc).sin() / (std::f64::consts::PI * x * fc) };
-                // Blackman window over the 32 taps.
-                let n = (x + HALF_TAPS as f64) / (2.0 * HALF_TAPS as f64);
-                let w = 0.42 - 0.5 * (2.0 * std::f64::consts::PI * n).cos() + 0.08 * (4.0 * std::f64::consts::PI * n).cos();
-                let c = sinc * w;
-                acc += self.buf[idx as usize] as f64 * c;
-                norm += c;
-            }
-            out.push(if norm.abs() > 1e-9 { (acc / norm) as f32 } else { 0.0 });
-            self.pos += self.step;
-        }
-        // Keep what the next samples still need.
-        let keep_from = (self.pos.floor() as isize - HALF_TAPS).max(0) as usize;
-        if keep_from > 0 {
-            self.buf.drain(..keep_from);
-            self.pos -= keep_from as f64;
+        for &s in input {
+            self.converter.push(s, |sample| out.push(sample));
         }
     }
 }
@@ -84,14 +101,20 @@ const FFT: usize = 512;
 /// The pill's nine dots, from 16 kHz audio: a Hann-windowed FFT every 512
 /// samples, each band's power in dB, smoothed a little.
 pub struct BandMeter {
-    pending: Vec<f32>,
+    pending: [f32; FFT],
+    pending_len: usize,
     ranges: Vec<(usize, usize)>,
     pub levels: [f32; bands::COUNT],
 }
 
 impl Default for BandMeter {
     fn default() -> Self {
-        Self { pending: Vec::with_capacity(FFT), ranges: bands::bin_ranges(FFT, SAMPLE_RATE as f64, bands::COUNT), levels: [0.0; bands::COUNT] }
+        Self {
+            pending: [0.0; FFT],
+            pending_len: 0,
+            ranges: bands::bin_ranges(FFT, SAMPLE_RATE as f64, bands::COUNT),
+            levels: [0.0; bands::COUNT],
+        }
     }
 }
 
@@ -100,10 +123,11 @@ impl BandMeter {
     pub fn feed(&mut self, samples: &[f32]) -> bool {
         let mut changed = false;
         for &s in samples {
-            self.pending.push(s);
-            if self.pending.len() == FFT {
+            self.pending[self.pending_len] = s;
+            self.pending_len += 1;
+            if self.pending_len == FFT {
                 self.measure();
-                self.pending.clear();
+                self.pending_len = 0;
                 changed = true;
             }
         }
@@ -111,8 +135,8 @@ impl BandMeter {
     }
 
     fn measure(&mut self) {
-        let mut re = vec![0.0f64; FFT];
-        let mut im = vec![0.0f64; FFT];
+        let mut re = [0.0f64; FFT];
+        let mut im = [0.0f64; FFT];
         for (i, &s) in self.pending.iter().enumerate() {
             let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (FFT - 1) as f64).cos();
             re[i] = s as f64 * w;
@@ -263,10 +287,11 @@ impl Capture {
     pub fn start(source: Source, sink: impl FnMut(&[f32]) + Send + 'static) -> Result<Capture, String> {
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(), String>>();
         let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (err_tx, err_rx) = mpsc::channel::<String>();
         let thread = std::thread::Builder::new()
             .name("coucou-audio".into())
             .spawn(move || {
-                let stream = match build_stream(&source, sink) {
+                let (stream, _rate) = match build_stream(&source, sink, err_tx) {
                     Ok(s) => s,
                     Err(err) => {
                         let _ = ready_tx.send(Err(err));
@@ -278,12 +303,83 @@ impl Capture {
                     return;
                 }
                 let _ = ready_tx.send(Ok(()));
-                let _ = stop_rx.recv();
+                loop {
+                    match stop_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            while let Ok(msg) = err_rx.try_recv() {
+                                crate::log::line(format!("audio: {msg}"));
+                            }
+                        }
+                    }
+                }
                 drop(stream);
             })
             .map_err(|e| e.to_string())?;
         match ready_rx.recv_timeout(Duration::from_secs(5)) {
             Ok(Ok(())) => Ok(Capture { stop: Some(stop_tx), thread: Some(thread) }),
+            Ok(Err(err)) => Err(err),
+            Err(_) => Err("the audio device did not answer".into()),
+        }
+    }
+
+    /// Opens `source` and emits exact 20 ms (`320`-sample) 16 kHz mono packets
+    /// over a bounded `tokio::sync::mpsc::Sender` using `try_send`. Never blocks
+    /// the WASAPI callback, ignores Xruns, and performs zero disk logging inside
+    /// the real-time audio thread (matched to DeskDive).
+    pub fn start_packets_16k(
+        source: Source,
+        tx: tokio::sync::mpsc::Sender<Vec<f32>>,
+    ) -> Result<(Capture, u32), String> {
+        let (ready_tx, ready_rx) = mpsc::channel::<Result<u32, String>>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        let (err_tx, err_rx) = mpsc::channel::<String>();
+        let thread = std::thread::Builder::new()
+            .name("coucou-audio-live".into())
+            .spawn(move || {
+                let mut packet = Vec::with_capacity(PACKET_SAMPLES_16K);
+                let (stream, rate) = match build_stream(
+                    &source,
+                    move |samples: &[f32]| {
+                        for &s in samples {
+                            packet.push(s);
+                            if packet.len() == PACKET_SAMPLES_16K {
+                                let full = std::mem::replace(
+                                    &mut packet,
+                                    Vec::with_capacity(PACKET_SAMPLES_16K),
+                                );
+                                let _ = tx.try_send(full);
+                            }
+                        }
+                    },
+                    err_tx,
+                ) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                if let Err(err) = stream.play() {
+                    let _ = ready_tx.send(Err(err.to_string()));
+                    return;
+                }
+                let _ = ready_tx.send(Ok(rate));
+                loop {
+                    match stop_rx.recv_timeout(Duration::from_millis(500)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            while let Ok(msg) = err_rx.try_recv() {
+                                crate::log::line(format!("audio live input: {msg}"));
+                            }
+                        }
+                    }
+                }
+                drop(stream);
+            })
+            .map_err(|e| e.to_string())?;
+        match ready_rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(Ok(rate)) => Ok((Capture { stop: Some(stop_tx), thread: Some(thread) }, rate)),
             Ok(Err(err)) => Err(err),
             Err(_) => Err("the audio device did not answer".into()),
         }
@@ -305,7 +401,11 @@ impl Drop for Capture {
     }
 }
 
-fn build_stream(source: &Source, mut sink: impl FnMut(&[f32]) + Send + 'static) -> Result<cpal::Stream, String> {
+fn build_stream(
+    source: &Source,
+    sink: impl FnMut(&[f32]) + Send + 'static,
+    err_tx: mpsc::Sender<String>,
+) -> Result<(cpal::Stream, u32), String> {
     let device = open_device(source).ok_or("no audio device")?;
     let supported = if *source == Source::System && cfg!(windows) {
         device.default_output_config().map_err(|e| e.to_string())?
@@ -316,33 +416,48 @@ fn build_stream(source: &Source, mut sink: impl FnMut(&[f32]) + Send + 'static) 
     let rate = supported.sample_rate();
     let format = supported.sample_format();
     let config: cpal::StreamConfig = supported.into();
-    let mut resampler = Resampler::new(rate);
-    let mut mono: Vec<f32> = Vec::with_capacity(4096);
-    let mut out: Vec<f32> = Vec::with_capacity(4096);
+    let mut converter = Converter::new(rate, SAMPLE_RATE);
+    let mut batch = [0.0f32; PACKET_SAMPLES_16K];
+    let mut batch_len = 0usize;
+    let mut sink = sink;
     let mut push = move |frame_samples: &mut dyn Iterator<Item = f32>| {
-        mono.clear();
         let mut acc = 0.0f32;
         let mut n = 0usize;
         for s in frame_samples {
             acc += s;
             n += 1;
             if n == channels {
-                mono.push(acc / channels as f32);
+                let mono = acc / channels as f32;
                 acc = 0.0;
                 n = 0;
+                converter.push(mono, |out| {
+                    batch[batch_len] = out;
+                    batch_len += 1;
+                    if batch_len == PACKET_SAMPLES_16K {
+                        sink(&batch);
+                        batch_len = 0;
+                    }
+                });
             }
         }
-        out.clear();
-        resampler.process(&mono, &mut out);
-        if !out.is_empty() {
-            sink(&out);
+    };
+    // Match DeskDive: silently ignore Xrun inside the real-time callback and
+    // forward only real device errors off-thread (never write logs from WASAPI).
+    let err_fn = move |err: cpal::Error| {
+        if err.kind() != cpal::ErrorKind::Xrun {
+            let _ = err_tx.send(err.to_string());
         }
     };
-    let err_fn = |err: cpal::Error| crate::log::line(format!("audio: {err}"));
     let stream = match format {
         cpal::SampleFormat::F32 => device.build_input_stream::<f32, _, _>(
             config,
             move |data: &[f32], _| push(&mut data.iter().copied()),
+            err_fn,
+            None,
+        ),
+        cpal::SampleFormat::F64 => device.build_input_stream::<f64, _, _>(
+            config,
+            move |data: &[f64], _| push(&mut data.iter().map(|&s| s as f32)),
             err_fn,
             None,
         ),
@@ -372,7 +487,7 @@ fn build_stream(source: &Source, mut sink: impl FnMut(&[f32]) + Send + 'static) 
         ),
         other => return Err(format!("unsupported sample format {other:?}")),
     };
-    stream.map_err(|e| e.to_string())
+    stream.map(|s| (s, rate)).map_err(|e| e.to_string())
 }
 
 // ── A recording in memory ─────────────────────────────────────────────────────
@@ -508,13 +623,56 @@ mod tests {
         for chunk in input.chunks(480) {
             r.process(chunk, &mut out);
         }
-        assert!((out.len() as i64 - 16_000).abs() < 40, "{} samples", out.len());
+        assert_eq!(out.len(), 16_000, "{} samples", out.len());
         // Zero crossings of a 440 Hz tone over the middle half second.
         let mid = &out[4000..12000];
         let crossings = mid.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
         assert!((crossings as i64 - 220).abs() <= 2, "{crossings}");
         let peak = mid.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
         assert!((peak - 0.5).abs() < 0.05, "{peak}");
+    }
+
+    #[test]
+    fn converter_packetizes_48k_to_320_and_24k_to_48k_without_step_glitches() {
+        let input = tone(440.0, 48_000, 0.2);
+        let mut down = Converter::new(48_000, SAMPLE_RATE);
+        let mut packets = Vec::new();
+        let mut cur = Vec::with_capacity(PACKET_SAMPLES_16K);
+        for chunk in input.chunks(191) {
+            for &s in chunk {
+                down.push(s, |y| {
+                    cur.push(y);
+                    if cur.len() == PACKET_SAMPLES_16K {
+                        packets.push(std::mem::take(&mut cur));
+                    }
+                });
+            }
+        }
+        assert_eq!(packets.len(), 10);
+        assert!(packets.iter().all(|p| p.len() == PACKET_SAMPLES_16K));
+
+        let src = tone(440.0, 24_000, 0.1);
+        let mut up_split = Converter::new(24_000, 48_000);
+        let mut upsampled_split = Vec::new();
+        for chunk in src.chunks(480) {
+            for &s in chunk {
+                up_split.push(s, |y| upsampled_split.push(y));
+            }
+        }
+        let mut up_full = Converter::new(24_000, 48_000);
+        let mut upsampled_full = Vec::new();
+        for &s in &src {
+            up_full.push(s, |y| upsampled_full.push(y));
+        }
+        assert_eq!(upsampled_split.len(), 4_800);
+        // Exact bit-for-bit continuity across split 480-sample packet boundaries.
+        assert_eq!(upsampled_split, upsampled_full);
+        // Expected max 440 Hz slope @ 24 kHz is 0.5 * 2π * 440 / 24000 ≈ 0.0576.
+        let max_step = upsampled_split[10..4790]
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0f32, f32::max);
+        assert!(max_step < 0.065, "phase discontinuity: max_step={max_step}");
     }
 
     #[test]

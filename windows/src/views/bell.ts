@@ -1,20 +1,19 @@
-// Bell Hub view — Cleanly split into 4 calm sub-tabs inside `.tool-panel` (x >= 92):
+// Bell Hub view — Cleanly split into 3 calm sub-tabs inside `.tool-panel` (x >= 92):
 //   1. Notifications (Windows toast list, count, Clear all, 1 centred empty/permission state)
 //   2. Focus (Coucoudoro 120px SVG ring, 44/34 round buttons, Focus|Stopwatch switch, presets & task list)
-//   3. System (Volume & Brightness PillSliders + connected Bluetooth battery chips)
-//   4. Weather (standalone Open-Meteo summary + refresh, off until user enables it)
+//   3. Weather (standalone Open-Meteo summary + refresh, off until user enables it)
+// Hardware toggles & Volume/Brightness sliders live in the dedicated Control Center tab.
 
 import { Bridge } from "../core/bridge";
 import { focusProgress, formatFocusClock, formatStopwatch, type CoucoudoroPhase } from "../core/focus";
 import { Sound } from "../core/sound";
 import { State } from "../core/state";
 import { language, t, tl } from "../i18n/i18n";
-import { pillSlider } from "./controls";
 import { clear, h, svg } from "./dom";
 import { ICONS } from "./icons";
 import type { ViewActions, ViewHost } from "./views";
 
-type BellSubTab = "notifications" | "focus" | "system" | "weather";
+type BellSubTab = "notifications" | "focus" | "weather";
 
 function phaseText(phase: CoucoudoroPhase): string {
   switch (phase) {
@@ -42,7 +41,6 @@ export function buildBellView(actions: ViewActions): ViewHost {
   const subBtns: Record<BellSubTab, HTMLElement> = {
     notifications: h("button", { class: "bell-sub-btn on", text: tl("Notifications"), onclick: () => setSub("notifications") }),
     focus: h("button", { class: "bell-sub-btn", text: tl("Focus"), onclick: () => setSub("focus") }),
-    system: h("button", { class: "bell-sub-btn", text: tl("System"), onclick: () => setSub("system") }),
     weather: h("button", { class: "bell-sub-btn", text: tl("Weather"), onclick: () => setSub("weather") }),
   };
   const subNav = h(
@@ -50,7 +48,6 @@ export function buildBellView(actions: ViewActions): ViewHost {
     { class: "bell-subnav" },
     subBtns.notifications,
     subBtns.focus,
-    subBtns.system,
     subBtns.weather,
   );
 
@@ -196,38 +193,7 @@ export function buildBellView(actions: ViewActions): ViewHost {
   const focusRightCol = h("div", { class: "focus-right" }, taskInput, taskList);
   const focusPane = h("div", { class: "bell-pane focus-pane" }, focusTopBar, h("div", { class: "focus-cols" }, focusLeftCol, focusRightCol));
 
-  // ── 3. System pane (throttled Volume & Brightness PillSliders + Bluetooth) ──
-  let volTimer: number | null = null;
-  let pendingVol = 50;
-  const volSlider = pillSlider(ICONS.volume2, 50, t("Volume"), (v) => {
-    pendingVol = v;
-    if (volTimer !== null) return;
-    volTimer = window.setTimeout(() => {
-      volTimer = null;
-      void Bridge.setSystemVolume(pendingVol);
-    }, 120);
-  });
-  let brightTimer: number | null = null;
-  let pendingBright = 70;
-  const brightSlider = pillSlider(ICONS.sun, 70, t("Brightness"), (v) => {
-    State.brightnessPercent = v;
-    pendingBright = v;
-    if (brightTimer !== null) return;
-    brightTimer = window.setTimeout(() => {
-      brightTimer = null;
-      void Bridge.setBrightness(pendingBright);
-    }, 120);
-  });
-  const btList = h("div", { class: "sys-bt-list" });
-  const sysPane = h(
-    "div",
-    { class: "bell-pane sys-pane" },
-    h("div", { class: "sys-sliders" }, volSlider.el, brightSlider.el),
-    h("div", { class: "sys-bt-head", text: tl("Bluetooth devices") }),
-    btList,
-  );
-
-  // ── 4. Weather pane ──
+  // ── 3. Weather pane ──
   const weatherCard = h("div", { class: "weather-body" });
   const weatherPane = h("div", { class: "bell-pane weather-pane" }, weatherCard);
 
@@ -237,7 +203,7 @@ export function buildBellView(actions: ViewActions): ViewHost {
     h(
       "div",
       { class: "card bell-card" },
-      h("div", { class: "tool-panel" }, subNav, notifPane, focusPane, sysPane, weatherPane),
+      h("div", { class: "tool-panel" }, subNav, notifPane, focusPane, weatherPane),
     ),
   );
 
@@ -258,26 +224,17 @@ export function buildBellView(actions: ViewActions): ViewHost {
 
   let hydrated = false;
   async function hydrate() {
-    const [focus, bt, notifs, status, weather, vol, bright, priv] = await Promise.all([
+    const [focus, notifs, status, weather, priv] = await Promise.all([
       Bridge.focusState(),
-      Bridge.bluetoothDevices(),
       Bridge.notificationList(),
       Bridge.toastListenerStatus(),
       State.settings.weather.enabled ? Bridge.weatherFetch(false) : Promise.resolve(null),
-      Bridge.getSystemVolume(),
-      Bridge.getBrightness(),
       Bridge.privacyIndicators(),
     ]);
     if (focus) State.focusSnapshot = focus;
-    if (bt) State.bluetoothDevices = bt;
     if (notifs) State.winNotifications = notifs;
     if (status) State.toastListenerStatus = status;
     if (weather) State.weatherInfo = weather;
-    if (vol != null) volSlider.setValue(vol);
-    if (bright != null) {
-      State.brightnessPercent = bright;
-      brightSlider.setValue(bright);
-    }
     if (priv) State.privacyIndicators = priv;
     renderActivePane();
   }
@@ -404,35 +361,6 @@ export function buildBellView(actions: ViewActions): ViewHost {
     }
   }
 
-  function renderSystem() {
-    brightSlider.el.style.display = State.brightnessPercent == null ? "none" : "flex";
-    clear(btList);
-    const devs = State.bluetoothDevices;
-    if (devs.length === 0) {
-      btList.append(
-        h(
-          "div",
-          { class: "tool-empty compact" },
-          h("div", { class: "tool-empty-title", text: t("No Bluetooth devices found") }),
-          h("div", { class: "tool-empty-sub", text: t("Connected headphones and earbuds show battery here.") }),
-        ),
-      );
-      return;
-    }
-    for (const dev of devs.slice(0, 6)) {
-      const bat = dev.batteryPercent != null ? `${dev.batteryPercent}%` : dev.connected ? t("Connected") : t("Paired");
-      btList.append(
-        h(
-          "div",
-          { class: dev.connected ? "bt-row on" : "bt-row" },
-          svg(ICONS.bluetooth, 15, { stroke: 1.8 }),
-          h("span", { class: "bt-name", text: dev.name }),
-          h("span", { class: "bt-badge", text: bat }),
-        ),
-      );
-    }
-  }
-
   function renderWeather() {
     clear(weatherCard);
     if (!State.settings.weather.enabled) {
@@ -495,12 +423,10 @@ export function buildBellView(actions: ViewActions): ViewHost {
   function renderActivePane() {
     notifPane.classList.toggle("on", subTab === "notifications");
     focusPane.classList.toggle("on", subTab === "focus");
-    sysPane.classList.toggle("on", subTab === "system");
     weatherPane.classList.toggle("on", subTab === "weather");
 
     if (subTab === "notifications") renderNotifications();
     else if (subTab === "focus") renderFocus();
-    else if (subTab === "system") renderSystem();
     else renderWeather();
   }
 

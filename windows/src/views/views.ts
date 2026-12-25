@@ -30,6 +30,7 @@ import { buildMusicView } from "./music";
 import { buildClipboardView } from "./clipboard";
 import { buildBellView } from "./bell";
 import { buildCaptureView } from "./capture";
+import { buildControlCenterView } from "./control_center";
 import { terminalAgentLabel } from "../core/launch";
 import { buildSpotifyCard, buildSpotifyPill, type SpotifyPillHost } from "./spotify";
 import { SPOTIFY_ID } from "../core/spotify";
@@ -155,6 +156,11 @@ export function buildHeader(actions: ViewActions): ViewHost {
     "button",
     { class: "tab", title: tl("Capture"), onclick: () => go("capture") },
     svg(ICONS.camera, 16),
+  );
+  const tabControl = h(
+    "button",
+    { class: "tab", title: tl("Control Center"), onclick: () => go("control") },
+    svg(ICONS.sliders, 16, { stroke: 1.7 }),
   );
 
   const gearBtn = h("button", { title: tl("Settings"), onclick: () => go("settings") }, svg(ICONS.gearLine, 18, { stroke: 1.6 }));
@@ -290,7 +296,7 @@ export function buildHeader(actions: ViewActions): ViewHost {
   const el = h(
     "div",
     { id: "header" },
-    h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch, tabMusic, tabClipboard, tabBell, tabCapture),
+    h("div", { class: "tabs" }, tabHome, tabChat, tabDrop, tabLaunch, tabMusic, tabClipboard, tabBell, tabCapture, tabControl),
     h("div", { class: "header-actions" }, voiceBtn, privacyDots, planPills, gearBtn, soundBtn, closeBtn),
   );
   const headerActions = el.lastElementChild as HTMLElement;
@@ -311,6 +317,8 @@ export function buildHeader(actions: ViewActions): ViewHost {
       tabBell.style.display = State.settings.bell.enabled ? "" : "none";
       tabCapture.classList.toggle("on", v === "capture");
       tabCapture.style.display = State.settings.capture.enabled ? "" : "none";
+      tabControl.classList.toggle("on", v === "control");
+      tabControl.style.display = State.settings.controlCenterEnabled !== false ? "" : "none";
       const termAgent = terminalAgentLabel(State.settings);
       tabLaunch.title = termAgent.id === "claude"
         ? t("New Claude Code session")
@@ -1126,6 +1134,7 @@ export function buildViews(
   map.set("clipboard", buildClipboardView(actions));
   map.set("bell", buildBellView(actions));
   map.set("capture", buildCaptureView(actions));
+  map.set("control", buildControlCenterView(actions));
   // Not in the Windows v1: sending a file by email, window attach + web result.
   map.set("mail", buildPlaceholder(tl("Sending by email isn't in this version."), ""));
   map.set("searching", buildPlaceholder(tl("Claude is searching…"), ""));

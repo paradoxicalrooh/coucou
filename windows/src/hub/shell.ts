@@ -15,7 +15,7 @@ import { searchSettings, type SettingsSearchHit } from "./search";
 export type PageId =
   | "dictation" | "notes" | "insights" | "dictionary" | "snippets" | "styles" | "flowsettings"
   | "general" | "pills" | "agents" | "chat" | "music" | "clipboard" | "notifications" | "focus" | "weather" | "capture" | "integrations" | "phone" | "shortcuts"
-  | "speech" | "voice" | "control" | "onboarding"
+  | "speech" | "voice" | "voiceId" | "control" | "care" | "onboarding"
   | "mailOverview" | "mailRules" | "mailBanned" | "mailVIP";
 
 interface PageDef {
@@ -56,7 +56,9 @@ export const NOTCH_PAGES: PageDef[] = [
 export const AI_CONTROL_PAGES: PageDef[] = [
   { id: "speech", icon: "mic", title: () => t("Speech & STT") },
   { id: "voice", icon: "wave", title: () => t("Voice & Live") },
+  { id: "voiceId", icon: "mic", title: () => t("Voice ID") },
   { id: "control", icon: "sliders", title: () => t("Computer & MCP"), subtitle: () => t("Safe UI Automation, capture exclusion, kill-switch and stdio MCP.") },
+  { id: "care", icon: "chart", title: () => t("PC Care & Doctor"), subtitle: () => t("Startup vitals scan, top memory apps, startup list and 1-click AI diagnostics.") },
 ];
 
 /** Mail (classic Outlook): Windows only, Linux has no Outlook. */

@@ -138,9 +138,13 @@ pub fn resolve_route(settings: &Settings, fast_model_override: &str) -> RouteTar
 /// Resolves provider + model + multimodal status for a specific role (`Voice` or `Control`),
 /// falling back to the active Chat provider/model when the role override is empty.
 pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_override: &str) -> RouteTarget {
-    let (role_provider, role_model) = match role {
-        RouteRole::Voice => (settings.voice_provider.trim(), settings.voice_model.trim()),
-        RouteRole::Control => (settings.control_provider.trim(), settings.control_model.trim()),
+    let (role_provider, role_model) = if settings.use_single_model {
+        ("", "")
+    } else {
+        match role {
+            RouteRole::Voice => (settings.voice_provider.trim(), settings.voice_model.trim()),
+            RouteRole::Control => (settings.control_provider.trim(), settings.control_model.trim()),
+        }
     };
     let effective_provider = if role_provider.is_empty() {
         settings.chat_provider.as_str()
@@ -148,7 +152,11 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
         role_provider
     };
     let model_for = |pid: &str| -> String {
-        if role == RouteRole::Voice && role_model.is_empty() && !fast_model_override.trim().is_empty() {
+        if !settings.use_single_model
+            && role == RouteRole::Voice
+            && role_model.is_empty()
+            && !fast_model_override.trim().is_empty()
+        {
             return fast_model_override.trim().to_string();
         }
         if !role_model.is_empty() && (role_provider.is_empty() || pid == effective_provider) {
@@ -227,6 +235,72 @@ pub fn resolve_route_for(settings: &Settings, role: RouteRole, fast_model_overri
     build("anthropic", settings.model.clone(), false, effective_provider != "anthropic", reason)
 }
 
+/// Returns `(transport, live_driver, live_model, summary)` tailored honestly to the chosen provider.
+/// Providers without a native bidirectional audio WebSocket use `"standard"` (STT -> Brain -> TTS).
+pub fn recommend_transport_for(provider_id: &str) -> (&'static str, &'static str, &'static str, &'static str) {
+    match provider_id.trim().to_ascii_lowercase().as_str() {
+        "google" => (
+            "live",
+            "gemini_live",
+            "gemini-2.5-flash-native-audio-preview-09-2025",
+            "Gemini Live enabled (native voice + vision + control in 1 WebSocket).",
+        ),
+        "openai" => (
+            "live",
+            "openai_realtime",
+            "gpt-4o-realtime-preview",
+            "OpenAI Realtime enabled (native bidirectional audio + tools).",
+        ),
+        _ => (
+            "standard",
+            "",
+            "",
+            "This provider has no native audio WebSocket; configured Standard (STT -> Brain -> TTS).",
+        ),
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecommendedTransport {
+    pub transport: String,
+    pub live_driver: String,
+    pub live_model: String,
+    pub message: String,
+}
+
+#[tauri::command]
+pub fn voice_apply_recommended(app: AppHandle, provider_id: Option<String>) -> RecommendedTransport {
+    let pid = provider_id
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| {
+            app.try_state::<Shared>()
+                .map(|s| s.settings.lock().unwrap().chat_provider.clone())
+                .unwrap_or_else(|| "anthropic".into())
+        });
+    let (transport, driver, model, msg) = recommend_transport_for(&pid);
+    if let Some(flow) = crate::flow::get(&app) {
+        let mut store = flow.store.lock().unwrap();
+        store.prefs.voice_transport = transport.to_string();
+        if !driver.is_empty() {
+            store.prefs.live_driver = driver.to_string();
+        }
+        if !model.is_empty() {
+            store.prefs.live_model = model.to_string();
+        }
+        if transport == "live" {
+            store.prefs.live_screen_share = true;
+        }
+        let _ = store.save_prefs();
+    }
+    RecommendedTransport {
+        transport: transport.to_string(),
+        live_driver: driver.to_string(),
+        live_model: model.to_string(),
+        message: msg.to_string(),
+    }
+}
+
 #[tauri::command]
 pub fn voice_route_info(app: AppHandle, role: Option<String>) -> RouteTarget {
     let settings = app
@@ -279,5 +353,44 @@ mod tests {
         let route = resolve_route(&s, "");
         assert!(route.is_multimodal);
         assert!(!route.limited_text_only);
+    }
+
+    #[test]
+    fn single_model_mode_ignores_per_role_overrides() {
+        let mut s = Settings::default();
+        s.use_single_model = true;
+        s.chat_provider = "ollama".into();
+        s.ollama_url = "http://127.0.0.1:11434".into();
+        s.chat_models.insert("ollama".into(), "gemma3:4b".into());
+        s.voice_provider = "openai".into();
+        s.voice_model = "gpt-4o-mini".into();
+        s.control_provider = "openrouter".into();
+        s.control_model = "deepseek/deepseek-r1".into();
+
+        let vr = resolve_route_for(&s, RouteRole::Voice, "ignored-fast");
+        let cr = resolve_route_for(&s, RouteRole::Control, "");
+        assert_eq!(vr.provider_id, "ollama");
+        assert_eq!(vr.model, "gemma3:4b");
+        assert_eq!(cr.provider_id, "ollama");
+        assert_eq!(cr.model, "gemma3:4b");
+    }
+
+    #[test]
+    fn recommend_transport_is_provider_agnostic() {
+        let (t, d, m, _) = recommend_transport_for("google");
+        assert_eq!(t, "live");
+        assert_eq!(d, "gemini_live");
+        assert!(m.contains("gemini"));
+
+        let (t, d, m, _) = recommend_transport_for("openai");
+        assert_eq!(t, "live");
+        assert_eq!(d, "openai_realtime");
+        assert!(m.contains("realtime"));
+
+        for other in ["anthropic", "openrouter", "ollama", "lmstudio", "custom"] {
+            let (t, d, _, _) = recommend_transport_for(other);
+            assert_eq!(t, "standard");
+            assert!(d.is_empty());
+        }
     }
 }

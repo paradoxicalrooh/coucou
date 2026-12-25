@@ -8,6 +8,8 @@
 // ~/.local/share/coucou/Models (Linux). From then on everything runs offline.
 
 pub mod audio;
+pub mod kws;
+pub mod speaker_id;
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -218,6 +220,27 @@ pub fn configure_stt(backend: &str, cloud_model: &str, custom_url: &str) {
     }
 }
 
+static WAKE_FORCE_EN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Temporarily pins offline Whisper wake listening to English when the wake
+/// phrase is in Latin script, without changing Live conversation languages.
+pub fn set_wake_force_english(on: bool) {
+    let prev = WAKE_FORCE_EN.swap(on, std::sync::atomic::Ordering::Relaxed);
+    if prev != on && active_backend().is_local() && !matches!(active_backend(), SttBackend::Parakeet) {
+        unload();
+    }
+}
+
+pub(crate) fn effective_whisper_lang(configured: &str, force_en: bool) -> String {
+    if force_en {
+        "en".into()
+    } else if configured == "auto" {
+        String::new()
+    } else {
+        configured.to_string()
+    }
+}
+
 pub fn configure_stt_language(lang: &str) {
     let norm = match lang.trim().to_ascii_lowercase().as_str() {
         "en" | "en_in" | "en-in" | "en-us" | "english" => "en",
@@ -261,9 +284,11 @@ pub enum ModelState {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelsStatus {
+    pub kws: ModelState,
     pub parakeet: ModelState,
     pub whisper_base: ModelState,
     pub whisper_small: ModelState,
+    pub kws_mb: u64,
     /// Size of the Parakeet + Diarizer download in MB.
     pub download_mb: u64,
     pub whisper_base_mb: u64,
@@ -301,9 +326,11 @@ fn state_for(kind: &str, ready: bool, d: &Downloads) -> ModelState {
 pub fn status() -> ModelsStatus {
     let d = downloads().lock().unwrap();
     ModelsStatus {
+        kws: state_for("kws", kws::is_present(), &d),
         parakeet: state_for("parakeet", PARAKEET.is_present() && DIARIZER.is_present(), &d),
         whisper_base: state_for("whisper_base", WHISPER_BASE.is_present(), &d),
         whisper_small: state_for("whisper_small", WHISPER_SMALL.is_present(), &d),
+        kws_mb: kws::ARCHIVE_SIZE / 1_000_000,
         download_mb: (PARAKEET.total_size() + DIARIZER.total_size()) / 1_000_000,
         whisper_base_mb: WHISPER_BASE.total_size() / 1_000_000,
         whisper_small_mb: WHISPER_SMALL.total_size() / 1_000_000,
@@ -345,6 +372,7 @@ pub fn download(app: AppHandle) {
 
 pub fn download_kind(app: AppHandle, kind: String) {
     let kind_norm = match kind.as_str() {
+        "kws" => "kws",
         "whisper_base" => "whisper_base",
         "whisper_small" => "whisper_small",
         _ => "parakeet",
@@ -361,7 +389,16 @@ pub fn download_kind(app: AppHandle, kind: String) {
     }
     emit_status(&app);
     tauri::async_runtime::spawn(async move {
-        let result = download_sets(&app, &kind_norm).await;
+        let result = if kind_norm == "kws" {
+            let app_cb = app.clone();
+            kws::download_model(move |frac| {
+                downloads().lock().unwrap().fraction = frac;
+                emit_status(&app_cb);
+            })
+            .await
+        } else {
+            download_sets(&app, &kind_norm).await
+        };
         {
             let mut d = downloads().lock().unwrap();
             d.running = None;
@@ -372,7 +409,9 @@ pub fn download_kind(app: AppHandle, kind: String) {
         match result {
             Ok(()) => {
                 crate::log::line(format!("speech models ({kind_norm}) downloaded"));
-                preload();
+                if kind_norm != "kws" {
+                    preload();
+                }
             }
             Err(err) => crate::log::line(format!("speech models ({kind_norm}) download failed: {err}")),
         }
@@ -448,9 +487,16 @@ pub fn remove(app: &AppHandle) {
 pub fn remove_kind(app: &AppHandle, kind: String) {
     unload();
     match kind.as_str() {
+        "kws" => {
+            kws::remove_model();
+        }
         "parakeet" => {
             let _ = std::fs::remove_dir_all(PARAKEET.dir());
-            let _ = std::fs::remove_dir_all(DIARIZER.dir());
+            if speaker_id::is_enrolled() {
+                let _ = std::fs::remove_file(DIARIZER.dir().join("segmentation.int8.onnx"));
+            } else {
+                let _ = std::fs::remove_dir_all(DIARIZER.dir());
+            }
         }
         "whisper_base" => {
             let _ = std::fs::remove_dir_all(WHISPER_BASE.dir());
@@ -459,8 +505,11 @@ pub fn remove_kind(app: &AppHandle, kind: String) {
             let _ = std::fs::remove_dir_all(WHISPER_SMALL.dir());
         }
         _ => {
+            kws::remove_model();
             let _ = std::fs::remove_dir_all(PARAKEET.dir());
-            let _ = std::fs::remove_dir_all(DIARIZER.dir());
+            if !speaker_id::is_enrolled() {
+                let _ = std::fs::remove_dir_all(DIARIZER.dir());
+            }
             let _ = std::fs::remove_dir_all(WHISPER_BASE.dir());
             let _ = std::fs::remove_dir_all(WHISPER_SMALL.dir());
         }
@@ -587,10 +636,11 @@ pub fn recognizer() -> Option<Arc<OfflineRecognizer>> {
         }
         SttBackend::WhisperBase => {
             let lang = stt_config().lock().unwrap().language.clone();
+            let force_en = WAKE_FORCE_EN.load(std::sync::atomic::Ordering::Relaxed);
             config.model_config.whisper = OfflineWhisperModelConfig {
                 encoder: Some(WHISPER_BASE.path("base-encoder.int8.onnx")),
                 decoder: Some(WHISPER_BASE.path("base-decoder.int8.onnx")),
-                language: Some(if lang == "auto" { String::new() } else { lang }),
+                language: Some(effective_whisper_lang(&lang, force_en)),
                 task: Some("transcribe".into()),
                 ..Default::default()
             };
@@ -600,10 +650,11 @@ pub fn recognizer() -> Option<Arc<OfflineRecognizer>> {
         }
         SttBackend::WhisperSmall => {
             let lang = stt_config().lock().unwrap().language.clone();
+            let force_en = WAKE_FORCE_EN.load(std::sync::atomic::Ordering::Relaxed);
             config.model_config.whisper = OfflineWhisperModelConfig {
                 encoder: Some(WHISPER_SMALL.path("small-encoder.int8.onnx")),
                 decoder: Some(WHISPER_SMALL.path("small-decoder.int8.onnx")),
-                language: Some(if lang == "auto" { String::new() } else { lang }),
+                language: Some(effective_whisper_lang(&lang, force_en)),
                 task: Some("transcribe".into()),
                 ..Default::default()
             };
@@ -647,6 +698,7 @@ pub fn preload() {
 /// Frees the model's memory (dictation turned off, models removed).
 pub fn unload() {
     *recognizer_slot().lock().unwrap() = None;
+    speaker_id::unload();
 }
 
 /// What was said, and each word with its place in the audio.

@@ -590,6 +590,26 @@ export const Bridge = {
   setPrivacyActive: (active: boolean) => call<void>("set_privacy_active", { active }),
   privacyIndicators: () => call<PrivacyIndicators>("privacy_indicators"),
 
+  // ── Control Center (src-tauri/src/control_center/mod.rs) ──────────────────
+  ccSnapshot: () => call<import("./state").ControlCenterSnapshot>("cc_snapshot"),
+  ccSetWifi: (on: boolean) => callOrThrow<import("./state").ControlCenterSnapshot>("cc_set_wifi", { on }),
+  ccSetBluetooth: (on: boolean) => callOrThrow<import("./state").ControlCenterSnapshot>("cc_set_bluetooth", { on }),
+  ccSetFlightMode: (on: boolean) => callOrThrow<import("./state").ControlCenterSnapshot>("cc_set_flight_mode", { on }),
+  ccSetHotspot: (on: boolean) => callOrThrow<import("./state").ControlCenterSnapshot>("cc_set_hotspot", { on }),
+  ccSetProjection: (mode: string) => callOrThrow<import("./state").ControlCenterSnapshot>("cc_set_projection", { mode }),
+  ccOpenSettings: (uri: string) => callOrThrow<void>("cc_open_settings", { uri }),
+  ccLockPc: () => callOrThrow<void>("cc_lock_pc"),
+
+  // ── DeskDive Doctor & OpenUltron PC Care ──────────────────────────────────
+  systemDoctor: () => call<DoctorReport>("system_doctor"),
+  startupScanNow: () => call<StartupScanReport>("startup_scan_now"),
+  pcCareTopProcesses: (limit = 10) => call<ProcessStat[]>("pc_care_top_processes", { limit }),
+  pcCareStartupApps: () => call<StartupItem[]>("pc_care_startup_apps"),
+  pcCareTempSizeMb: () => call<number>("pc_care_temp_size_mb"),
+  pcCareCleanTemp: (confirmed: boolean) => callOrThrow<TempCleanResult>("pc_care_clean_temp", { confirmed }),
+  pcCareCloseProcess: (pid: number, name: string, confirmed: boolean) =>
+    callOrThrow<string>("pc_care_close_process", { pid, name, confirmed }),
+
   // ── Capture (Screenshot + Screen Recorder + 30-day History) ───────────────
   captureFullscreen: () => callOrThrow<CaptureItem | null>("capture_fullscreen"),
   captureArea: () => callOrThrow<CaptureItem | null>("capture_area"),
@@ -847,6 +867,52 @@ export interface SystemStatsPayload {
   battery: { present: boolean; percent: number; isCharging: boolean; remainingMinutes: number | null } | null;
   uptimeSeconds: number;
   userIdleSeconds: number;
+}
+
+export interface DoctorCheck {
+  id: string;
+  status: "ok" | "warn" | "fail";
+  title: string;
+  detail: string;
+  fixPage: string | null;
+}
+
+export interface DoctorReport {
+  checks: DoctorCheck[];
+  okCount: number;
+  warnCount: number;
+  failCount: number;
+}
+
+export interface ProcessStat {
+  pid: number;
+  name: string;
+  memoryMb: number;
+}
+
+export interface StartupItem {
+  name: string;
+  source: string;
+  command: string;
+}
+
+export interface StartupScanReport {
+  stats: SystemStatsPayload;
+  wifiSsid: string | null;
+  earbudsName: string | null;
+  earbudsBattery: number | null;
+  topProcesses: ProcessStat[];
+  startupCount: number;
+  tempMb: number;
+  alerts: string[];
+  summary: string;
+}
+
+export interface TempCleanResult {
+  ok: boolean;
+  deletedFiles: number;
+  freedMb: number;
+  message: string;
 }
 
 export async function onEvent<T>(name: string, handler: (payload: T) => void) {

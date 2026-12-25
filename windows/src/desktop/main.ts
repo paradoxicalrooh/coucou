@@ -73,6 +73,15 @@ class DesktopMochi {
   private notifHovered = false;
   private menuOpen = false;
   private bandEls: HTMLElement[] = [];
+  private voiceCard: {
+    el: HTMLElement;
+    chip: HTMLElement;
+    btn: HTMLButtonElement;
+    heard: HTMLElement;
+    action: HTMLElement;
+    answer: HTMLElement;
+    bars: HTMLElement[];
+  } | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -133,6 +142,19 @@ class DesktopMochi {
     await onEvent<WinNotificationItem>("win-notification", (item) => {
       if (!item) return;
       this.showNotification(item);
+    });
+    await onEvent<{ summary: string; alerts?: string[] }>("startup-scan", (report) => {
+      if (!report?.summary) return;
+      const body = report.alerts && report.alerts.length > 0
+        ? report.alerts.slice(0, 2).join(" · ")
+        : t("All vitals look healthy.");
+      this.showNotification({
+        id: Date.now(),
+        appName: t("System Check"),
+        title: report.summary,
+        body,
+        timestamp: Date.now(),
+      });
     });
     this.applySide();
     await emitToWindow(ISLAND, DESKTOP_EVENTS.ready);
@@ -317,18 +339,31 @@ class DesktopMochi {
     return "listening";
   }
 
+  private tailCaption(text: string, maxChars: number): string {
+    const chars = Array.from(text);
+    if (chars.length <= maxChars) return text;
+    const slice = chars.slice(chars.length - maxChars).join("");
+    const firstSpace = slice.indexOf(" ");
+    const clean = firstSpace > 0 && firstSpace < 18 ? slice.slice(firstSpace + 1) : slice;
+    return `…${clean}`;
+  }
+
   private renderPlacard() {
     const host = this.placardEl;
     if (!host) return;
-    host.replaceChildren();
-    this.bandEls = [];
 
     if (!this.visible) {
+      host.replaceChildren();
+      this.voiceCard = null;
+      this.bandEls = [];
       void Bridge.desktopHot([]);
       return;
     }
 
     if (this.menuOpen) {
+      host.replaceChildren();
+      this.voiceCard = null;
+      this.bandEls = [];
       const mode = this.smartMode();
       const menu = document.createElement("div");
       menu.className = "mochi-menu";
@@ -360,64 +395,82 @@ class DesktopMochi {
 
     const v = this.voice;
     if (v) {
-      const card = document.createElement("div");
-      card.className = "mochi-card";
-      const top = document.createElement("div");
-      top.className = "mochi-top";
-      const chip = document.createElement("span");
-      chip.className = v.pcArmed ? "mochi-chip armed" : "mochi-chip";
-      chip.textContent = v.pcArmed ? t("PC") : t("Chat");
-      const bars = document.createElement("span");
-      bars.className = "mochi-bars";
-      for (let i = 0; i < 9; i++) {
-        const dot = document.createElement("i");
-        bars.append(dot);
-        this.bandEls.push(dot);
+      if (!this.voiceCard) {
+        host.replaceChildren();
+        const card = document.createElement("div");
+        card.className = "mochi-card voice";
+        const top = document.createElement("div");
+        top.className = "mochi-top";
+        const chip = document.createElement("span");
+        const bars = document.createElement("span");
+        bars.className = "mochi-bars";
+        const barDots: HTMLElement[] = [];
+        for (let i = 0; i < 9; i++) {
+          const dot = document.createElement("i");
+          bars.append(dot);
+          barDots.push(dot);
+        }
+        const btn = document.createElement("button");
+        const glyph = document.createElement("span");
+        glyph.className = "glyph";
+        btn.append(glyph);
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          void FlowBridge.voiceSmartToggle();
+        });
+        btn.addEventListener("contextmenu", (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.menuOpen = true;
+          this.renderPlacard();
+        });
+        top.append(chip, bars, btn);
+        const heard = document.createElement("div");
+        heard.className = "mochi-heard";
+        const action = document.createElement("div");
+        action.className = "mochi-action";
+        const answer = document.createElement("div");
+        answer.className = "mochi-answer";
+        card.append(top, heard, action, answer);
+        host.append(card);
+        this.voiceCard = { el: card, chip, btn, heard, action, answer, bars: barDots };
+        this.bandEls = barDots;
       }
+      const vc = this.voiceCard;
+      vc.chip.className = v.pcArmed ? "mochi-chip armed" : "mochi-chip";
+      vc.chip.textContent = v.pcArmed ? t("PC") : t("Chat");
       const mode = this.smartMode();
-      const btn = document.createElement("button");
-      btn.className = `mochi-smart ${mode}`;
-      btn.title = mode === "listening"
+      vc.btn.className = `mochi-smart ${mode}`;
+      vc.btn.title = mode === "listening"
         ? t("Listening · Click to pause · Right-click for menu")
         : mode === "muted"
           ? t("Mic muted · Click to unmute · Right-click for menu")
           : mode === "paused"
             ? t("Paused · Click to resume · Right-click for menu")
             : t("Stopped · Click to start · Right-click for menu");
-      const glyph = document.createElement("span");
-      glyph.className = "glyph";
-      btn.append(glyph);
-      btn.addEventListener("click", (e) => {
-        e.stopPropagation();
-        void FlowBridge.voiceSmartToggle();
-      });
-      btn.addEventListener("contextmenu", (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.menuOpen = true;
-        this.renderPlacard();
-      });
-      top.append(chip, bars, btn);
-      card.append(top);
       const heardText = v.heard || (v.paused ? t("Paused") : v.muted ? t("Mic muted") : t("Listening…"));
-      const heard = document.createElement("div");
-      heard.className = "mochi-heard";
-      heard.textContent = heardText;
-      card.append(heard);
+      vc.heard.textContent = this.tailCaption(heardText, 110);
       if (v.action) {
-        const act = document.createElement("div");
-        act.className = "mochi-action";
-        act.textContent = v.action;
-        card.append(act);
+        vc.action.style.display = "";
+        vc.action.textContent = v.action;
+      } else {
+        vc.action.style.display = "none";
+        vc.action.textContent = "";
       }
       if (v.answer) {
-        const ans = document.createElement("div");
-        ans.className = "mochi-answer";
-        ans.textContent = v.answer;
-        card.append(ans);
+        vc.answer.style.display = "";
+        vc.answer.textContent = this.tailCaption(v.answer, 170);
+      } else {
+        vc.answer.style.display = "none";
+        vc.answer.textContent = "";
       }
-      host.append(card);
+      this.reportHot();
+      return;
     }
+
+    host.replaceChildren();
+    this.voiceCard = null;
+    this.bandEls = [];
 
     const n = this.notif;
     if (n && !v) {

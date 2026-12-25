@@ -17,7 +17,10 @@ pub enum ActionRisk {
 
 static ABORTED: AtomicBool = AtomicBool::new(false);
 static LAST_AGENT_POS: LazyLock<Mutex<Option<(i32, i32)>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_USER_YIELD_UNTIL: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_AGENT_INPUT_TICK: AtomicU64 = AtomicU64::new(0);
 static LAST_ESC_DOWN: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+const USER_YIELD_COOLDOWN: Duration = Duration::from_secs(3);
 static PENDING_CONFIRMS: LazyLock<Mutex<HashMap<u64, mpsc::Sender<bool>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static NEXT_CONFIRM_ID: AtomicU64 = AtomicU64::new(1);
@@ -181,8 +184,105 @@ pub struct ConfirmRequest {
 pub fn reset_abort() {
     ABORTED.store(false, Ordering::SeqCst);
     *LAST_AGENT_POS.lock().unwrap() = None;
+    *LAST_USER_YIELD_UNTIL.lock().unwrap() = None;
     REPEAT_GUARD.lock().unwrap().reset();
     PROGRESS_GUARD.lock().unwrap().reset();
+}
+
+/// Clears soft user-activity yield (called when the user verbally requests a new action).
+pub fn clear_user_yield() {
+    *LAST_USER_YIELD_UNTIL.lock().unwrap() = None;
+    *LAST_AGENT_POS.lock().unwrap() = None;
+}
+
+/// Marks that the synthetic agent just sent input so Windows `GetLastInputInfo`
+/// ignores Coucou's own clicks/keys when detecting physical user activity.
+pub fn note_agent_input_now() {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        LAST_AGENT_INPUT_TICK.store(unsafe { GetTickCount() } as u64, Ordering::Relaxed);
+    }
+}
+
+/// Sets a soft 3-second yield window during which synthetic click/type actions
+/// are skipped while Live voice listening & screen context remain active.
+pub fn note_user_yield() {
+    *LAST_USER_YIELD_UNTIL.lock().unwrap() = Some(Instant::now() + USER_YIELD_COOLDOWN);
+}
+
+#[cfg(test)]
+pub fn yield_active_at(until: Option<Instant>, now: Instant) -> bool {
+    until.is_some_and(|t| now < t)
+}
+
+/// Hard emergency kill-switch check (double-Esc or explicit Stop/Pause only).
+/// Never pauses Live listening on ordinary mouse/keyboard browsing.
+pub fn check_double_esc_abort() -> Option<&'static str> {
+    if is_aborted() {
+        return Some("Aborted by user stop signal.");
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
+        let esc_down = unsafe { GetAsyncKeyState(VK_ESCAPE.0 as i32) } < 0;
+        if esc_down {
+            let mut last = LAST_ESC_DOWN.lock().unwrap();
+            let now = Instant::now();
+            if last.is_some_and(|t| now.duration_since(t) < Duration::from_millis(650)) {
+                ABORTED.store(true, Ordering::SeqCst);
+                return Some("Stopped: double-Esc emergency kill-switch triggered.");
+            }
+            *last = Some(now);
+        }
+    }
+    None
+}
+
+/// Soft physical-input yield check for synthetic desktop actions (`click`, `type`,
+/// `hotkey`, `scroll`). Keeps Live listening & screen context ON while blocking
+/// only stray clicking/typing during active user mouse/keyboard use.
+pub fn check_action_yield() -> Option<&'static str> {
+    if is_aborted() {
+        return Some("failed: Aborted by user stop signal.");
+    }
+    let now = Instant::now();
+    if LAST_USER_YIELD_UNTIL.lock().unwrap().is_some_and(|t| now < t) {
+        return Some("yielded: user is actively using mouse/keyboard — skipped click/type, still listening.");
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::System::SystemInformation::GetTickCount;
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            if let Some((ax, ay)) = *LAST_AGENT_POS.lock().unwrap() {
+                if (pt.x - ax).abs() > 36 || (pt.y - ay).abs() > 36 {
+                    note_user_yield();
+                    return Some("yielded: user moved the mouse — skipped click/type, still listening.");
+                }
+            }
+        }
+        let mut lii = LASTINPUTINFO {
+            cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+            dwTime: 0,
+        };
+        if unsafe { GetLastInputInfo(&mut lii) }.as_bool() {
+            let now_tick = unsafe { GetTickCount() };
+            let last_agent = LAST_AGENT_INPUT_TICK.load(Ordering::Relaxed) as u32;
+            let age_ms = now_tick.wrapping_sub(lii.dwTime);
+            // Only treat as physical user activity if input happened within 1500 ms
+            // and strictly AFTER Coucou's own last synthetic input (> 250 ms gap).
+            if age_ms < 1500 && lii.dwTime.wrapping_sub(last_agent) > 250 {
+                note_user_yield();
+                return Some("yielded: user is actively typing/moving mouse — skipped click/type, still listening.");
+            }
+        }
+    }
+    None
 }
 
 pub fn abort() {
@@ -193,8 +293,48 @@ pub fn is_aborted() -> bool {
     ABORTED.load(Ordering::SeqCst)
 }
 
+/// Note agent input tick right before dispatching a click/key/type.
 pub fn note_agent_cursor(x: i32, y: i32) {
     *LAST_AGENT_POS.lock().unwrap() = Some((x, y));
+    note_agent_input_now();
+}
+
+/// Clears the last synthetic cursor position (used after user clicks Allow so moving
+/// the mouse to click Coucou's own card never triggers a false takeover abort).
+pub fn clear_agent_cursor() {
+    *LAST_AGENT_POS.lock().unwrap() = None;
+}
+
+pub fn has_pending_confirm() -> bool {
+    !PENDING_CONFIRMS.lock().unwrap().is_empty()
+}
+
+/// Parses unambiguous spoken yes/no confirmations in English & Hindi/Hinglish.
+pub fn parse_voice_confirmation(text: &str) -> Option<bool> {
+    let clean = text
+        .trim()
+        .trim_matches(|c: char| matches!(c, '.' | '!' | '?' | ',' | '।' | '"'))
+        .to_lowercase();
+    if clean.is_empty() {
+        return None;
+    }
+    let yes = matches!(
+        clean.as_str(),
+        "yes" | "yeah" | "yep" | "allow" | "approve" | "confirm" | "proceed" | "go ahead"
+            | "do it" | "ok" | "okay" | "sure" | "haan" | "ha" | "han" | "हाँ" | "हां" | "करो" | "ठीक है"
+    );
+    if yes {
+        return Some(true);
+    }
+    let no = matches!(
+        clean.as_str(),
+        "no" | "nope" | "deny" | "cancel" | "abort" | "stop" | "don't" | "dont"
+            | "nahi" | "nahin" | "mat karo" | "नहीं" | "रुको" | "रद्द"
+    );
+    if no {
+        return Some(false);
+    }
+    None
 }
 
 /// Checks if the user moved the physical mouse away (> 32 px) or pressed Esc twice.
@@ -229,6 +369,45 @@ pub fn check_physical_takeover() -> Option<&'static str> {
         }
     }
     None
+}
+
+/// DeskDive-style `Calm` 300 ms pre-click guard:
+/// waits briefly before synthetic clicks and aborts cleanly if the user nudges the mouse
+/// past `deadband_px` or triggers abort / pause.
+pub fn wait_calm_guard(wait_ms: u64, deadband_px: i32) -> Result<(), String> {
+    if is_aborted() {
+        return Err("Cancelled by user safety takeover.".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut start = POINT::default();
+        let has_start = unsafe { GetCursorPos(&mut start) }.is_ok();
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while Instant::now() < deadline {
+            if is_aborted() {
+                return Err("Cancelled by user safety takeover.".into());
+            }
+            if has_start {
+                let mut now = POINT::default();
+                if unsafe { GetCursorPos(&mut now) }.is_ok() {
+                    let dx = (now.x - start.x).abs();
+                    let dy = (now.y - start.y).abs();
+                    if dx > deadband_px || dy > deadband_px {
+                        return Err("Click cancelled: physical mouse movement detected during Calm guard.".into());
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (wait_ms, deadband_px);
+    }
+    Ok(())
 }
 
 /// Detects if the current foreground window runs elevated (Administrator / UAC).
@@ -455,11 +634,25 @@ pub fn wait_for_user_confirm(app: &AppHandle, kind: &str, description: &str) -> 
 
 pub fn resolve_confirm(id: u64, allow: bool) -> bool {
     if let Some(tx) = PENDING_CONFIRMS.lock().unwrap().remove(&id) {
+        if allow {
+            clear_agent_cursor();
+            ABORTED.store(false, Ordering::SeqCst);
+        }
         let _ = tx.send(allow);
         true
     } else {
         false
     }
+}
+
+pub fn resolve_latest_confirm(allow: bool) -> Option<u64> {
+    let key = PENDING_CONFIRMS.lock().unwrap().keys().copied().max();
+    if let Some(id) = key {
+        if resolve_confirm(id, allow) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -538,5 +731,30 @@ mod tests {
             classify_action_full("auto", "type", &[], "Chrome", "", "rm -rf foo", false),
             ActionRisk::NeedsConfirm
         );
+    }
+
+    #[test]
+    fn voice_confirmation_parses_clear_yes_no_only() {
+        assert_eq!(parse_voice_confirmation("Yes!"), Some(true));
+        assert_eq!(parse_voice_confirmation("go ahead"), Some(true));
+        assert_eq!(parse_voice_confirmation("हाँ"), Some(true));
+        assert_eq!(parse_voice_confirmation("haan"), Some(true));
+        assert_eq!(parse_voice_confirmation("no."), Some(false));
+        assert_eq!(parse_voice_confirmation("cancel"), Some(false));
+        assert_eq!(parse_voice_confirmation("नहीं"), Some(false));
+        assert_eq!(parse_voice_confirmation("open youtube instead"), None);
+    }
+
+    #[test]
+    fn soft_yield_expires_and_never_sets_global_abort() {
+        reset_abort();
+        let t0 = Instant::now();
+        assert!(yield_active_at(Some(t0 + Duration::from_secs(3)), t0 + Duration::from_secs(1)));
+        assert!(!yield_active_at(Some(t0 + Duration::from_secs(3)), t0 + Duration::from_secs(4)));
+        note_user_yield();
+        assert!(!is_aborted(), "soft yield must never trigger hard abort");
+        assert!(check_action_yield().is_some_and(|m| m.starts_with("yielded:")));
+        clear_user_yield();
+        assert!(!is_aborted());
     }
 }

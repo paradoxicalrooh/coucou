@@ -31,6 +31,11 @@ pub fn sync_settings(settings: &crate::settings::Settings) {
     BANNER_ENABLED.store(settings.bell.bluetooth_banner_enabled, Ordering::Relaxed);
 }
 
+/// Returns the last scanned Bluetooth device list without triggering a new scan.
+pub fn cached_devices() -> Vec<BluetoothDeviceInfo> {
+    KNOWN.lock().unwrap().clone()
+}
+
 #[tauri::command]
 pub async fn bluetooth_devices() -> Vec<BluetoothDeviceInfo> {
     #[cfg(target_os = "windows")]

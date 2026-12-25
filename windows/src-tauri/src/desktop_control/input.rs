@@ -85,6 +85,7 @@ pub fn scroll_at(delta: i32) -> Result<(), String> {
                 },
             },
         }];
+        super::guard::note_agent_input_now();
         let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err("SendInput scroll rejected.".into());
@@ -165,6 +166,7 @@ pub fn type_text(text: &str) -> Result<(), String> {
         if inputs.is_empty() {
             return Ok(());
         }
+        super::guard::note_agent_input_now();
         let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
         if sent == 0 {
             return Err("SendInput typing rejected.".into());
@@ -178,86 +180,212 @@ pub fn type_text(text: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedKey {
+    vk: u16,
+    extended: bool,
+    modifier: bool,
+}
+
+#[cfg(any(windows, test))]
+fn expand_hotkey_tokens(keys: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in keys {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > 1 && trimmed.contains('+') {
+            for part in trimmed.split('+') {
+                let p = part.trim();
+                if !p.is_empty() {
+                    out.push(p.to_string());
+                }
+            }
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+#[cfg(any(windows, test))]
+fn parse_key_token(raw: &str) -> Result<ParsedKey, String> {
+    let key = raw.trim().to_ascii_lowercase();
+    let parsed = match key.as_str() {
+        "ctrl" | "control" | "lctrl" | "rctrl" => ParsedKey { vk: 0x11, extended: false, modifier: true },
+        "alt" | "option" | "lalt" | "ralt" => ParsedKey { vk: 0x12, extended: false, modifier: true },
+        "shift" | "lshift" | "rshift" => ParsedKey { vk: 0x10, extended: false, modifier: true },
+        "win" | "windows" | "lwin" | "meta" | "super" | "cmd" | "command" => {
+            ParsedKey { vk: 0x5B, extended: true, modifier: true }
+        }
+        "rwin" => ParsedKey { vk: 0x5C, extended: true, modifier: true },
+        "enter" | "return" => ParsedKey { vk: 0x0D, extended: false, modifier: false },
+        "tab" => ParsedKey { vk: 0x09, extended: false, modifier: false },
+        "esc" | "escape" => ParsedKey { vk: 0x1B, extended: false, modifier: false },
+        "space" => ParsedKey { vk: 0x20, extended: false, modifier: false },
+        "backspace" | "back" => ParsedKey { vk: 0x08, extended: false, modifier: false },
+        "del" | "delete" => ParsedKey { vk: 0x2E, extended: true, modifier: false },
+        "ins" | "insert" => ParsedKey { vk: 0x2D, extended: true, modifier: false },
+        "home" => ParsedKey { vk: 0x24, extended: true, modifier: false },
+        "end" => ParsedKey { vk: 0x23, extended: true, modifier: false },
+        "pageup" | "pgup" => ParsedKey { vk: 0x21, extended: true, modifier: false },
+        "pagedown" | "pgdn" => ParsedKey { vk: 0x22, extended: true, modifier: false },
+        "up" | "arrowup" => ParsedKey { vk: 0x26, extended: true, modifier: false },
+        "down" | "arrowdown" => ParsedKey { vk: 0x28, extended: true, modifier: false },
+        "left" | "arrowleft" => ParsedKey { vk: 0x25, extended: true, modifier: false },
+        "right" | "arrowright" => ParsedKey { vk: 0x27, extended: true, modifier: false },
+        s if s.starts_with('f') && s.len() <= 3 => {
+            let n = s[1..].parse::<u16>().map_err(|_| format!("Unknown key in hotkey: {raw}"))?;
+            if !(1..=24).contains(&n) {
+                return Err(format!("Unknown key in hotkey: {raw}"));
+            }
+            ParsedKey { vk: 0x70 + (n - 1), extended: false, modifier: false }
+        }
+        s if s.len() == 1 && s.as_bytes()[0].is_ascii_alphanumeric() => {
+            ParsedKey { vk: s.as_bytes()[0].to_ascii_uppercase() as u16, extended: false, modifier: false }
+        }
+        _ => return Err(format!("Unknown key in hotkey: {raw}")),
+    };
+    Ok(parsed)
+}
+
+#[cfg(any(windows, test))]
+fn parse_hotkey(keys: &[String]) -> Result<Vec<ParsedKey>, String> {
+    let expanded = expand_hotkey_tokens(keys);
+    if expanded.is_empty() {
+        return Err("No valid keys in hotkey".into());
+    }
+    let mut parsed = Vec::with_capacity(expanded.len());
+    for tok in &expanded {
+        parsed.push(parse_key_token(tok)?);
+    }
+    Ok(parsed)
+}
+
 pub fn send_hotkey(keys: &[String]) -> Result<(), String> {
+    let parsed = parse_hotkey(keys)?;
     #[cfg(windows)]
     {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_BACK, VK_CONTROL, VK_DELETE,
-            VK_DOWN, VK_ESCAPE, VK_F1, VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6,
-            VK_F7, VK_F8, VK_F9, VK_LEFT, VK_LWIN, VK_MENU, VK_RETURN, VK_RIGHT, VK_SHIFT,
-            VK_SPACE, VK_TAB, VK_UP,
+            GetKeyboardLayout, MapVirtualKeyExW, MapVirtualKeyW, SendInput, INPUT, INPUT_0,
+            INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP,
+            MAPVK_VK_TO_VSC_EX, VIRTUAL_KEY,
         };
-        let vks: Vec<(VIRTUAL_KEY, bool)> = keys
-            .iter()
-            .filter_map(|k| match k.trim().to_lowercase().as_str() {
-                "ctrl" | "control" => Some((VK_CONTROL, false)),
-                "alt" => Some((VK_MENU, false)),
-                "shift" => Some((VK_SHIFT, false)),
-                "win" | "meta" | "super" => Some((VK_LWIN, true)),
-                "enter" | "return" => Some((VK_RETURN, false)),
-                "tab" => Some((VK_TAB, false)),
-                "esc" | "escape" => Some((VK_ESCAPE, false)),
-                "space" => Some((VK_SPACE, false)),
-                "backspace" | "back" => Some((VK_BACK, false)),
-                "del" | "delete" => Some((VK_DELETE, true)),
-                "up" => Some((VK_UP, true)),
-                "down" => Some((VK_DOWN, true)),
-                "left" => Some((VK_LEFT, true)),
-                "right" => Some((VK_RIGHT, true)),
-                "f1" => Some((VK_F1, false)),
-                "f2" => Some((VK_F2, false)),
-                "f3" => Some((VK_F3, false)),
-                "f4" => Some((VK_F4, false)),
-                "f5" => Some((VK_F5, false)),
-                "f6" => Some((VK_F6, false)),
-                "f7" => Some((VK_F7, false)),
-                "f8" => Some((VK_F8, false)),
-                "f9" => Some((VK_F9, false)),
-                "f10" => Some((VK_F10, false)),
-                "f11" => Some((VK_F11, false)),
-                "f12" => Some((VK_F12, false)),
-                s if s.len() == 1 => {
-                    let b = s.as_bytes()[0].to_ascii_uppercase();
-                    if b.is_ascii_alphanumeric() { Some((VIRTUAL_KEY(b as u16), false)) } else { None }
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+
+        let layout = unsafe {
+            let fg = GetForegroundWindow();
+            let tid = if !fg.0.is_null() { GetWindowThreadProcessId(fg, None) } else { 0 };
+            GetKeyboardLayout(tid)
+        };
+        let resolve_scan = |vk: u16| -> u16 {
+            let raw = unsafe {
+                if !layout.0.is_null() {
+                    MapVirtualKeyExW(vk as u32, MAPVK_VK_TO_VSC_EX, Some(layout))
+                } else {
+                    MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC_EX)
                 }
-                _ => None,
-            })
-            .collect();
-        if vks.is_empty() {
-            return Err("No valid keys in hotkey".into());
-        }
-        let key_evt = |vk, extended: bool, extra: KEYBD_EVENT_FLAGS| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: vk,
-                    wScan: 0,
-                    dwFlags: if extended { extra | KEYEVENTF_EXTENDEDKEY } else { extra },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
+            };
+            (raw & 0xff) as u16
         };
-        let mut down_seq = Vec::with_capacity(vks.len());
-        for &(vk, ext) in &vks {
-            down_seq.push(key_evt(vk, ext, KEYBD_EVENT_FLAGS(0)));
+        let send_stroke = |k: ParsedKey, pressed: bool| -> Result<(), String> {
+            super::guard::note_agent_input_now();
+            let mut flags = if pressed { KEYBD_EVENT_FLAGS(0) } else { KEYEVENTF_KEYUP };
+            if k.extended {
+                flags |= KEYEVENTF_EXTENDEDKEY;
+            }
+            let input = [INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(k.vk),
+                        wScan: resolve_scan(k.vk),
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            }];
+            let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+            if sent == 0 {
+                return Err("SendInput hotkey rejected.".into());
+            }
+            Ok(())
+        };
+
+        // Press modifiers first, hold briefly so Windows shell hooks (Win+M / Win+D) register,
+        // then press main keys, release main keys, and release modifiers in reverse order.
+        let (mods, main): (Vec<ParsedKey>, Vec<ParsedKey>) =
+            parsed.into_iter().partition(|k| k.modifier);
+        let mut held: Vec<ParsedKey> = Vec::new();
+        for &m in &mods {
+            if let Err(err) = send_stroke(m, true) {
+                for &h in held.iter().rev() {
+                    let _ = send_stroke(h, false);
+                }
+                return Err(err);
+            }
+            held.push(m);
         }
-        let mut up_seq = Vec::with_capacity(vks.len());
-        for &(vk, ext) in vks.iter().rev() {
-            up_seq.push(key_evt(vk, ext, KEYEVENTF_KEYUP));
+        if !mods.is_empty() && !main.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let sent_down = unsafe { SendInput(&down_seq, std::mem::size_of::<INPUT>() as i32) };
-        std::thread::sleep(std::time::Duration::from_millis(15));
-        let sent_up = unsafe { SendInput(&up_seq, std::mem::size_of::<INPUT>() as i32) };
-        if sent_down == 0 || sent_up == 0 {
-            return Err("SendInput hotkey rejected.".into());
+        for &k in &main {
+            if let Err(err) = send_stroke(k, true) {
+                for &h in held.iter().rev() {
+                    let _ = send_stroke(h, false);
+                }
+                return Err(err);
+            }
+            held.push(k);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        let mut first_err: Option<String> = None;
+        for &h in held.iter().rev() {
+            if let Err(err) = send_stroke(h, false) {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+            if h.modifier && !main.is_empty() {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
         }
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = keys;
+        let _ = parsed;
         Err("Desktop hotkeys require Windows.".into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parser_supports_windows_aliases_and_rejects_unknown_keys() {
+        let win_m = parse_hotkey(&["windows".into(), "m".into()]).unwrap();
+        assert_eq!(win_m.len(), 2);
+        assert!(win_m[0].modifier && win_m[0].extended && win_m[0].vk == 0x5B);
+        assert!(!win_m[1].modifier && win_m[1].vk == b'M' as u16);
+
+        let combo = parse_hotkey(&["Win+D".into()]).unwrap();
+        assert_eq!(combo.len(), 2);
+        assert_eq!(combo[0].vk, 0x5B);
+        assert_eq!(combo[1].vk, b'D' as u16);
+
+        let lwin = parse_hotkey(&["lwin".into(), "r".into()]).unwrap();
+        assert_eq!(lwin[0].vk, 0x5B);
+
+        // Must fail loudly instead of silently dropping an unknown modifier.
+        let err = parse_hotkey(&["boguskey".into(), "m".into()]).unwrap_err();
+        assert!(err.contains("boguskey"), "{err}");
     }
 }
