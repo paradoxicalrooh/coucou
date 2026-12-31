@@ -116,7 +116,7 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
 /// Safe compact tool-argument log line (masks typed text content to length only).
 fn summarize_tool_args(name: &str, args: &Value) -> String {
     match name {
-        "click" => {
+        "click" | "hover" => {
             if let Some(id) = args["id"].as_str().or_else(|| args["element_id"].as_str()) {
                 format!("(id={id})")
             } else if let Some(pt) = args.get("point") {
@@ -251,12 +251,31 @@ fn live_tools(include_desktop_visual: bool, delegate_model_label: Option<&str>) 
     if include_desktop_visual {
         tools.push(json!({
             "name": "inspect",
-            "description": "Read the active window's interactive UI Automation element IDs (e1, e2, ...) and capture a fresh screenshot. Call before clicking an unseen control or after an unverified action.",
+            "description": "Read viewport-ranked UI Automation element IDs (e1..eN) and return a single screenshot with numbered colored Set-of-Marks boxes painted on each element. Always call BEFORE clicking any visual target.",
             "parameters": { "type": "object", "properties": {} }
         }));
         tools.push(json!({
+            "name": "hover",
+            "description": "Move the mouse cursor WITHOUT clicking to verify aim or when asked not to click. Returns the real UI element under the cursor plus a zoomed crosshair reticle crop.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Element ID from inspect (e.g. \"e12\")." },
+                    "point": {
+                        "type": "object",
+                        "description": "Fallback normalized coordinates in [0,1].",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" }
+                        },
+                        "required": ["x", "y"]
+                    }
+                }
+            }
+        }));
+        tools.push(json!({
             "name": "click",
-            "description": "Click a UI element. Prefer `id` from the latest `inspect` (e.g. \"e1\"). Only pass normalized `point` {x,y} in [0,1] (NEVER pixels or [0,1000]) when no element ID matches.",
+            "description": "Click a UI element. Read the colored box number from the latest inspect screenshot and pass `id` (e.g. \"e42\"). Raw `point` {x,y} in [0,1] requires a recent inspect and NEVER accepts pixels or [0,1000].",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -696,6 +715,7 @@ pub fn run(
         let mut echo_gate = echo::EchoGate::default();
         let mut meter = audio::BandMeter::default();
         let mut cancelled_ids = HashSet::<String>::new();
+        let tool_gate = std::sync::Arc::new(std::sync::Mutex::new(()));
         let (tool_tx, mut tool_rx) = tokio::sync::mpsc::unbounded_channel::<ToolOutcome>();
         let mut guard_tick = tokio::time::interval(Duration::from_millis(80));
         guard_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -932,6 +952,7 @@ pub fn run(
                                             "inspect" | "desktop_inspect" | "desktop_ui_tree" => {
                                                 "Checking screen…".to_string()
                                             }
+                                            "hover" => "Aiming…".into(),
                                             "click" => "Clicking…".into(),
                                             "type" => "Typing…".into(),
                                             "key" => "Shortcut…".into(),
@@ -958,15 +979,20 @@ pub fn run(
                                         super::show(&app, Some(v));
                                         let app_t = app.clone();
                                         let tx_t = tool_tx.clone();
+                                        let gate_t = tool_gate.clone();
                                         let id_t = id.clone();
                                         let name_t = name.clone();
                                         let args_t = args.clone();
                                         tokio::task::spawn_blocking(move || {
+                                            // Serialize tool execution so overlapping click/inspect calls never race.
+                                            let _serial = gate_t.lock().unwrap_or_else(|e| e.into_inner());
                                             let t0 = Instant::now();
                                             let (result, post_frame) = if matches!(name_t.as_str(), "inspect" | "desktop_inspect") {
-                                                let (out, _, _) = crate::desktop_control::tool_inspect(&app_t);
-                                                let jpg = crate::desktop_control::capture_realtime_jpeg_base64();
-                                                (out, jpg)
+                                                let (out, frame, _) = crate::desktop_control::tool_inspect(&app_t);
+                                                (out, frame)
+                                            } else if name_t == "hover" {
+                                                let (out, crop, _) = crate::desktop_control::tool_hover(&app_t, &args_t);
+                                                (out, crop)
                                             } else if name_t == "delegate_pc_task" {
                                                 let goal = args_t["goal"].as_str().unwrap_or("").trim().to_string();
                                                 let mut brain = super::brain::Brain::default();

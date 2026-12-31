@@ -6,10 +6,73 @@ pub mod guard;
 pub mod input;
 pub mod ui_tree;
 
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use serde_json::{json, Value};
 use tauri::{AppHandle, Manager};
 
 use crate::Shared;
+
+struct InspectRecord {
+    hwnd: isize,
+    at: Instant,
+}
+
+struct BlindClickRecord {
+    x: i32,
+    y: i32,
+    digest: [u8; 256],
+}
+
+static LAST_INSPECT: LazyLock<Mutex<Option<InspectRecord>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_BLIND_CLICK: LazyLock<Mutex<Option<BlindClickRecord>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+const INSPECT_TTL: Duration = Duration::from_secs(10);
+
+fn check_inspect_before_point_guard(cur_hwnd: isize, now: Instant) -> Result<(), String> {
+    let guard = LAST_INSPECT.lock().unwrap();
+    let Some(rec) = guard.as_ref() else {
+        return Err(
+            "failed: Call inspect before clicking by raw coordinates. Inspect paints numbered Set-of-Marks boxes so you can pass click(id=\"eN\")."
+                .into(),
+        );
+    };
+    if rec.hwnd != 0 && cur_hwnd != 0 && rec.hwnd != cur_hwnd {
+        return Err(
+            "failed: Foreground window changed since last inspect — call inspect first and pick click(id=\"eN\")."
+                .into(),
+        );
+    }
+    if now.saturating_duration_since(rec.at) > INSPECT_TTL {
+        return Err(
+            "failed: Last inspect is older than 10 seconds — call inspect first so you click fresh Set-of-Marks IDs."
+                .into(),
+        );
+    }
+    Ok(())
+}
+
+fn check_duplicate_blind_click(x: i32, y: i32, cur_digest: &[u8; 256]) -> Result<(), String> {
+    let guard = LAST_BLIND_CLICK.lock().unwrap();
+    if let Some(prev) = guard.as_ref() {
+        let same_spot = (prev.x - x).abs() <= 24 && (prev.y - y).abs() <= 24;
+        let same_screen = crate::capture::screenshot::frame_diff_score(&prev.digest, cur_digest) < 1.5;
+        if same_spot && same_screen {
+            return Err(
+                "failed: Blocked duplicate raw point click at the same spot on an unchanged screen — call inspect and click by id=\"eN\" or choose a different target."
+                    .into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn current_frame_digest() -> Option<[u8; 256]> {
+    let (_, sw, sh, rgba) = crate::capture::screenshot::capture_screen_rgba_with_rect()?;
+    Some(crate::capture::screenshot::perceptual_digest_16x16(&rgba, sw, sh))
+}
 
 /// Applies `WDA_EXCLUDEFROMCAPTURE` so Coucou's HUD windows stay invisible to
 /// computer-vision screen captures when enabled.
@@ -97,11 +160,14 @@ fn screen_bounds() -> (i32, i32, i32, i32) {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
         };
-        let w = unsafe { GetSystemMetrics(SM_CXSCREEN) }.max(1);
-        let h = unsafe { GetSystemMetrics(SM_CYSCREEN) }.max(1);
-        (0, 0, w, h)
+        let x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let w = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
+        let h = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        (x, y, w, h)
     }
     #[cfg(not(windows))]
     {
@@ -151,7 +217,7 @@ fn resolve_coords(input: &Value, require_point: bool) -> Result<(i32, i32), Stri
 
 /// Captures a compact realtime JPEG screenshot (<= 256 KB base64) for Live WebSockets.
 pub fn capture_realtime_jpeg_base64() -> Option<(&'static str, String)> {
-    crate::capture::screenshot::capture_screen_realtime_jpeg_base64(1024, 256 * 1024)
+    crate::capture::screenshot::capture_screen_realtime_jpeg_base64(1280, 256 * 1024)
 }
 
 /// Converts DeskDive-style whole wheel ticks (-20..20) to Windows `MOUSEEVENTF_WHEEL` delta
@@ -176,21 +242,110 @@ fn quick_state_hash() -> u64 {
     h.finish()
 }
 
-/// Combined inspect tool for Live: captures UI Automation element IDs (`e1`, `e2`, ...)
-/// AND returns screenshot metadata so the model can use `click(id)` accurately.
-pub fn tool_inspect(app: &AppHandle) -> (String, Option<String>, bool) {
-    let (meta, png_opt, _) = tool_screenshot_with_image(app);
+/// Single-capture inspect tool for Live: reads viewport-ranked UI Automation elements
+/// (`e1`, `e2`, ...), paints numbered Set-of-Marks boxes + subtle `0.1`..`0.9` edge ticks
+/// directly onto ONE WIC JPEG (`<= 256 KB`), and caches `LAST_INSPECT` for point guarding.
+pub fn tool_inspect(app: &AppHandle) -> (String, Option<(&'static str, String)>, bool) {
+    let settings = app
+        .try_state::<Shared>()
+        .map(|s| s.settings.lock().unwrap().clone())
+        .unwrap_or_default();
+    if !settings.desktop_control.enabled {
+        return ("Desktop control is turned off in Settings → Computer & MCP.".into(), None, false);
+    }
+    let route = crate::voice::router::resolve_route_for(
+        &settings,
+        crate::voice::router::RouteRole::Control,
+        "",
+    );
     let snap = ui_tree::read_foreground_tree();
-    let elements = snap.compact_elements(60);
+    *LAST_INSPECT.lock().unwrap() = Some(InspectRecord {
+        hwnd: snap.window_hwnd,
+        at: Instant::now(),
+    });
+    let elements = snap.compact_elements(80);
+    let frame = if route.limited_text_only {
+        None
+    } else {
+        crate::capture::screenshot::capture_screen_rgba_with_rect().and_then(|(rect, sw, sh, mut rgba)| {
+            let marks: Vec<(u32, i32, i32, i32, i32)> = snap
+                .nodes
+                .iter()
+                .take(80)
+                .enumerate()
+                .map(|(i, n)| ((i + 1) as u32, n.rect.0, n.rect.1, n.rect.2, n.rect.3))
+                .collect();
+            crate::capture::screenshot::overlay_som_marks(&mut rgba, sw, sh, &marks, rect);
+            crate::capture::screenshot::overlay_edge_grid(&mut rgba, sw, sh);
+            crate::capture::screenshot::encode_rgba_realtime_jpeg_base64(sw, sh, &rgba, 1280, 256 * 1024)
+        })
+    };
+    let note = if frame.is_some() {
+        "Numbered boxes painted on the attached screenshot match e1..eN below. Pass click(id=\"eN\") — NEVER guess pixel coordinates."
+    } else if route.limited_text_only {
+        "Limited text-only mode active: screenshot capture is disabled."
+    } else {
+        "Screenshot capture unavailable."
+    };
     let out = if elements.is_empty() {
-        format!("Window: \"{}\"\nelevated: {}\nNo UI Automation controls reported.\n{meta}", snap.window_title, snap.elevated)
+        format!("Window: \"{}\"\nelevated: {}\nNo UI Automation controls reported.\n{note}", snap.window_title, snap.elevated)
     } else {
         format!(
-            "Window: \"{}\"\nelevated: {}\nInteractive elements (prefer click(id) over pixel points):\n{elements}\n{meta}",
+            "Window: \"{}\"\nelevated: {}\n{note}\nInteractive elements:\n{elements}",
             snap.window_title, snap.elevated
         )
     };
-    (out, png_opt, false)
+    (out, frame, false)
+}
+
+/// Non-clicking hover tool: moves cursor to `id` or normalized `point`, reports the real
+/// UI Automation control underneath, and returns a zoomed 480x320 reticle crop to verify aim.
+pub fn tool_hover(app: &AppHandle, input: &Value) -> (String, Option<(&'static str, String)>, bool) {
+    let cfg = app
+        .try_state::<Shared>()
+        .map(|s| s.settings.lock().unwrap().desktop_control.clone())
+        .unwrap_or_default();
+    if !cfg.enabled {
+        return ("Desktop control is disabled in Settings → Computer & MCP.".into(), None, false);
+    }
+    if crate::voice::is_session_paused() {
+        return ("Paused by user (red square). Resume before moving the mouse.".into(), None, false);
+    }
+    if let Some(why) = guard::check_action_yield() {
+        return (why.into(), None, false);
+    }
+    let elem_id = input["id"]
+        .as_str()
+        .or_else(|| input["element_id"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let (x, y, src_label) = if let Some(id) = elem_id {
+        match ui_tree::resolve_element_id(id) {
+            Ok(node) => (node.center_x, node.center_y, format!("{id} \"{}\"", node.name)),
+            Err(err) => return (err, None, false),
+        }
+    } else {
+        match resolve_coords(input, true) {
+            Ok((px, py)) => (px, py, format!("point ({px}, {py})")),
+            Err(err) => return (err, None, false),
+        }
+    };
+    if let Err(err) = input::move_mouse(x, y) {
+        return (format!("failed: {err}"), None, false);
+    }
+    let actual = ui_tree::element_at_point(x, y)
+        .map(|(n, k)| format!("[{k}] \"{n}\""))
+        .unwrap_or_else(|| "unknown control".into());
+    let crop = crate::capture::screenshot::capture_screen_rgba_with_rect().and_then(|(rect, sw, sh, rgba)| {
+        let (cw, ch, buf) =
+            crate::capture::screenshot::crop_with_reticle(&rgba, sw, sh, x - rect.0, y - rect.1, 480, 320);
+        crate::capture::screenshot::encode_rgba_realtime_jpeg_base64(cw, ch, &buf, 480, 128 * 1024)
+    });
+    (
+        format!("executed: hovered {src_label} at ({x}, {y}) — actual element under cursor: {actual}. Reticle crop attached."),
+        crop,
+        true,
+    )
 }
 
 pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
@@ -226,11 +381,14 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let needs_point = matches!(kind, "click" | "double_click" | "right_click" | "drag");
-    let mut resolved_label = input["target_label"]
+    let model_label = input["target_label"]
         .as_str()
         .or_else(|| input["label"].as_str())
         .unwrap_or("")
         .to_string();
+    let mut resolved_label = model_label.clone();
+    let mut used_raw_point = false;
+    let prev_hwnd = guard::capture_foreground_hwnd();
     let (x, y) = if needs_point {
         if let Some(id) = elem_id {
             match ui_tree::resolve_element_id(id) {
@@ -243,6 +401,10 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
                 Err(err) => return (err, false),
             }
         } else {
+            if let Err(err) = check_inspect_before_point_guard(prev_hwnd, Instant::now()) {
+                return (err, false);
+            }
+            used_raw_point = true;
             match resolve_coords(input, true) {
                 Ok(pt) => pt,
                 Err(err) => return (err, false),
@@ -251,8 +413,33 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
     } else {
         (0, 0)
     };
+    let actual_under_cursor = if needs_point && used_raw_point {
+        ui_tree::element_at_point(x, y)
+    } else {
+        None
+    };
+    if let Some((ref real_name, ref real_kind)) = actual_under_cursor {
+        resolved_label = if real_name.is_empty() {
+            format!("[{real_kind}]")
+        } else {
+            format!("{real_name} [{real_kind}]")
+        };
+    }
     let target_label = resolved_label.as_str();
     let typed_text = input["text"].as_str().unwrap_or("");
+
+    let before_digest = if matches!(kind, "click" | "double_click" | "right_click" | "hotkey" | "drag") {
+        current_frame_digest()
+    } else {
+        None
+    };
+    if used_raw_point {
+        if let Some(ref bd) = before_digest {
+            if let Err(err) = check_duplicate_blind_click(x, y, bd) {
+                return (err, false);
+            }
+        }
+    }
 
     let repeat_sig = format!("{kind}:{}:{}:{}:{typed_text}", x / 12, y / 12, keys.join("+"));
     if guard::check_repeat_guard(&repeat_sig) {
@@ -263,12 +450,29 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
         );
     }
 
+    let mismatch_note = if used_raw_point && !model_label.trim().is_empty() {
+        if let Some((ref real_name, _)) = actual_under_cursor {
+            if !real_name.is_empty()
+                && !real_name.to_ascii_lowercase().contains(&model_label.trim().to_ascii_lowercase())
+                && !model_label.trim().to_ascii_lowercase().contains(&real_name.to_ascii_lowercase())
+            {
+                format!(" (note: actual element differs from requested \"{model_label}\")")
+            } else {
+                String::new()
+            }
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     let description = match kind {
         "click" | "double_click" | "right_click" => {
             if target_label.is_empty() {
-                format!("{kind} at ({x}, {y})")
+                format!("{kind} at ({x}, {y}){mismatch_note}")
             } else {
-                format!("{kind} \"{target_label}\" at ({x}, {y})")
+                format!("{kind} \"{target_label}\" at ({x}, {y}){mismatch_note}")
             }
         }
         "drag" => format!("Drag to ({x}, {y})"),
@@ -282,7 +486,6 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
         _ => return (format!("Unknown desktop action: {kind}"), false),
     };
 
-    let prev_hwnd = guard::capture_foreground_hwnd();
     let fg_title = guard::foreground_window_title();
     let has_pw = kind == "type" && guard::is_focused_password_control();
     if guard::classify_action_full(
@@ -332,19 +535,50 @@ pub fn tool_action(app: &AppHandle, input: &Value) -> (String, bool) {
         "focus" => Ok(()),
         _ => Err(format!("Unsupported action: {kind}")),
     };
+    if res.is_ok() && matches!(kind, "click" | "double_click" | "right_click" | "hotkey") {
+        std::thread::sleep(Duration::from_millis(350));
+    }
     let after_hash = quick_state_hash();
-    let stalled = guard::check_progress_guard(before_hash, after_hash);
+    let after_digest = if res.is_ok() && before_digest.is_some() {
+        current_frame_digest()
+    } else {
+        None
+    };
+    let visual_delta = match (before_digest.as_ref(), after_digest.as_ref()) {
+        (Some(b), Some(a)) => crate::capture::screenshot::frame_diff_score(b, a),
+        _ => 0.0,
+    };
+    let visually_changed = visual_delta >= 2.0;
+    let state_changed = before_hash != after_hash || visually_changed;
+    let stalled = guard::check_progress_guard(
+        before_hash,
+        if visually_changed { after_hash.wrapping_add(1) } else { after_hash },
+    );
+    if used_raw_point && res.is_ok() {
+        if state_changed {
+            *LAST_BLIND_CLICK.lock().unwrap() = None;
+        } else if let Some(bd) = before_digest {
+            *LAST_BLIND_CLICK.lock().unwrap() = Some(BlindClickRecord { x, y, digest: bd });
+        }
+    }
     match res {
         Ok(()) if stalled => (
-            format!("applied_unverified: {description} (ProgressGuard: 3 actions with no visible window/focus change — call desktop_inspect before continuing)"),
+            format!("applied_unverified: {description} (ProgressGuard: 3 actions with no visible change — call inspect before continuing)"),
             true,
         ),
-        Ok(()) if before_hash == after_hash && matches!(kind, "hotkey" | "click" | "double_click" | "right_click") => (
-            format!("applied_unverified: {description} (foreground window unchanged — call desktop_inspect and check screenshot before claiming success)"),
+        Ok(()) if !state_changed && matches!(kind, "hotkey" | "click" | "double_click" | "right_click") => (
+            format!("applied_unverified: {description} (screen and window unchanged — call inspect and check screenshot before claiming success)"),
             true,
         ),
-        Ok(()) if before_hash != after_hash && matches!(kind, "hotkey" | "click" | "double_click" | "right_click" | "drag") => (
-            format!("verified: {description} (foreground window changed)"),
+        Ok(()) if state_changed && matches!(kind, "hotkey" | "click" | "double_click" | "right_click" | "drag") => (
+            format!(
+                "verified: {description} ({})",
+                if before_hash != after_hash {
+                    "foreground window changed"
+                } else {
+                    "screen updated"
+                }
+            ),
             true,
         ),
         Ok(()) => (format!("executed: {description}"), true),
@@ -395,5 +629,23 @@ mod tests {
         assert!(resolve_coords(&json!({ "x": 518, "y": 975 }), true).is_err());
         assert!(resolve_coords(&json!({ "point": { "x": 0.4, "y": 0.6 } }), true).is_ok());
         assert!(resolve_coords(&json!({}), true).is_err());
+    }
+
+    #[test]
+    fn inspect_before_point_and_duplicate_blind_click_guards_work() {
+        *LAST_INSPECT.lock().unwrap() = None;
+        assert!(check_inspect_before_point_guard(10, Instant::now()).is_err());
+        *LAST_INSPECT.lock().unwrap() = Some(InspectRecord { hwnd: 10, at: Instant::now() });
+        assert!(check_inspect_before_point_guard(10, Instant::now()).is_ok());
+        assert!(check_inspect_before_point_guard(20, Instant::now()).is_err());
+        assert!(check_inspect_before_point_guard(10, Instant::now() + Duration::from_secs(12)).is_err());
+
+        let d = [42u8; 256];
+        *LAST_BLIND_CLICK.lock().unwrap() = Some(BlindClickRecord { x: 500, y: 700, digest: d });
+        assert!(check_duplicate_blind_click(510, 712, &d).is_err());
+        assert!(check_duplicate_blind_click(800, 700, &d).is_ok());
+        let mut d2 = d;
+        d2.iter_mut().for_each(|v| *v = v.wrapping_add(20));
+        assert!(check_duplicate_blind_click(510, 712, &d2).is_ok());
     }
 }

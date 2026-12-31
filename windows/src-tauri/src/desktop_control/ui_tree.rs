@@ -17,6 +17,8 @@ pub struct UiNode {
     pub center_y: i32,
     pub enabled: bool,
     pub is_password: bool,
+    #[serde(skip)]
+    pub rect: (i32, i32, i32, i32),
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -78,6 +80,79 @@ pub fn store_snapshot_for_test(snap: UiSnapshot) {
     *LAST_SNAPSHOT.lock().unwrap() = Some(snap);
 }
 
+/// Ranks discovered UIA nodes viewport-first so browser tabs/toolbars never starve
+/// page content (e.g. YouTube Shorts cards, videos, buttons), and deduplicates nested
+/// same-area controls (`Link` + `Image` + `ListItem`).
+pub fn rank_viewport_nodes(raw: Vec<UiNode>, max_total: usize, max_content: usize) -> Vec<UiNode> {
+    let mut deduped: Vec<UiNode> = Vec::new();
+    for node in raw {
+        let (l, t, r, b) = node.rect;
+        let area = (r - l).max(0) as i64 * (b - t).max(0) as i64;
+        if let Some(pos) = deduped.iter().position(|e| {
+            let (el, et, er, eb) = e.rect;
+            (e.center_x - node.center_x).abs() <= 14
+                && (e.center_y - node.center_y).abs() <= 14
+                && (er - el - (r - l)).abs() <= 40
+                && (eb - et - (b - t)).abs() <= 40
+        }) {
+            let prefer_new = (!node.name.trim().is_empty() && deduped[pos].name.trim().is_empty())
+                || (matches!(node.control_type.as_str(), "Link" | "Button" | "Edit")
+                    && !matches!(deduped[pos].control_type.as_str(), "Link" | "Button" | "Edit"));
+            if prefer_new && area > 0 {
+                deduped[pos] = node;
+            }
+            continue;
+        }
+        deduped.push(node);
+    }
+
+    let (mut content, mut chrome): (Vec<UiNode>, Vec<UiNode>) = deduped
+        .into_iter()
+        .partition(|n| {
+            let (l, t, r, b) = n.rect;
+            let area = (r - l).max(0) as i64 * (b - t).max(0) as i64;
+            t >= 140 && (area >= 2_000 || matches!(n.control_type.as_str(), "Link" | "Button" | "Edit"))
+        });
+
+    // Prefer named larger interactive cards inside the viewport first (top-to-bottom, left-to-right).
+    content.sort_by(|a, b| {
+        let a_named = !a.name.trim().is_empty();
+        let b_named = !b.name.trim().is_empty();
+        let a_area = (a.rect.2 - a.rect.0).max(0) as i64 * (a.rect.3 - a.rect.1).max(0) as i64;
+        let b_area = (b.rect.2 - b.rect.0).max(0) as i64 * (b.rect.3 - b.rect.1).max(0) as i64;
+        b_named
+            .cmp(&a_named)
+            .then_with(|| (b_area >= 12_000).cmp(&(a_area >= 12_000)))
+            .then_with(|| (a.rect.1 / 80).cmp(&(b.rect.1 / 80)))
+            .then_with(|| a.rect.0.cmp(&b.rect.0))
+    });
+    content.truncate(max_content);
+    let chrome_keep = max_total.saturating_sub(content.len()).min(28);
+    chrome.truncate(chrome_keep);
+
+    let mut out = Vec::with_capacity(content.len() + chrome.len());
+    out.extend(content);
+    out.extend(chrome);
+    out.truncate(max_total);
+    for (idx, node) in out.iter_mut().enumerate() {
+        node.id = format!("e{}", idx + 1);
+    }
+    out
+}
+
+/// Returns the actual UI Automation `(name, control_type)` currently under screen coordinates `(x, y)`.
+pub fn element_at_point(x: i32, y: i32) -> Option<(String, String)> {
+    #[cfg(windows)]
+    {
+        win_impl::element_at_point(x, y)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
 pub fn read_foreground_tree() -> UiSnapshot {
     let snap = {
         #[cfg(windows)]
@@ -114,7 +189,9 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowTextW};
 
-    const MAX_NODES: usize = 120;
+    const MAX_NODES: usize = 160;
+    const MAX_VISITED: usize = 3000;
+    const TIME_BUDGET_MS: u64 = 60;
 
     fn control_label(id: i32) -> Option<&'static str> {
         if id == UIA_ButtonControlTypeId.0 {
@@ -173,7 +250,8 @@ mod win_impl {
             return UiSnapshot { window_title, elevated, nodes, window_hwnd };
         };
 
-        // BFS traversal capped for sub-50 ms responsiveness.
+        // BFS traversal capped by count & wall-clock budget for snappy viewport inspection.
+        let started = std::time::Instant::now();
         let mut queue: VecDeque<IUIAutomationElement> = VecDeque::new();
         let mut visited = 0usize;
         if let Ok(first) = unsafe { walker.GetFirstChildElement(&root) } {
@@ -181,7 +259,10 @@ mod win_impl {
         }
         while let Some(el) = queue.pop_front() {
             visited += 1;
-            if visited > 1200 || nodes.len() >= MAX_NODES {
+            if visited > MAX_VISITED
+                || nodes.len() >= MAX_NODES * 2
+                || started.elapsed().as_millis() >= TIME_BUDGET_MS as u128
+            {
                 break;
             }
             if let Ok(next_sib) = unsafe { walker.GetNextSiblingElement(&el) } {
@@ -209,9 +290,8 @@ mod win_impl {
             }
             let enabled = unsafe { el.CurrentIsEnabled() }.map(|b| b.as_bool()).unwrap_or(true);
             let is_password = unsafe { el.CurrentIsPassword() }.map(|b| b.as_bool()).unwrap_or(false);
-            let next_id = format!("e{}", nodes.len() + 1);
             nodes.push(UiNode {
-                id: next_id,
+                id: String::new(),
                 name: name.trim().chars().take(80).collect(),
                 control_type: kind.into(),
                 automation_id: auto_id.trim().chars().take(64).collect(),
@@ -219,10 +299,37 @@ mod win_impl {
                 center_y: rect.top + h / 2,
                 enabled,
                 is_password,
+                rect: (rect.left, rect.top, rect.right, rect.bottom),
             });
         }
+        let ranked = super::rank_viewport_nodes(nodes, MAX_NODES, 80);
         let _ = TreeScope_Subtree;
-        UiSnapshot { window_title, elevated, nodes, window_hwnd }
+        UiSnapshot { window_title, elevated, nodes: ranked, window_hwnd }
+    }
+
+    pub fn element_at_point(x: i32, y: i32) -> Option<(String, String)> {
+        use windows::Win32::Foundation::POINT;
+        let com_ok = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        struct ComDrop(bool);
+        impl Drop for ComDrop {
+            fn drop(&mut self) {
+                if self.0 {
+                    unsafe { CoUninitialize() };
+                }
+            }
+        }
+        let _com = ComDrop(com_ok);
+        let uia = unsafe {
+            CoCreateInstance::<_, IUIAutomation>(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+        }
+        .ok()?;
+        let el = unsafe { uia.ElementFromPoint(POINT { x, y }) }.ok()?;
+        let name = unsafe { el.CurrentName() }
+            .map(|b| b.to_string().trim().chars().take(80).collect::<String>())
+            .unwrap_or_default();
+        let ctype = unsafe { el.CurrentControlType() }.map(|t| t.0).unwrap_or(0);
+        let kind = control_label(ctype).unwrap_or("Control").to_string();
+        Some((name, kind))
     }
 }
 
@@ -246,6 +353,7 @@ mod tests {
                     center_y: 20,
                     enabled: true,
                     is_password: false,
+                    rect: (100, 10, 140, 30),
                 },
                 UiNode {
                     id: "e2".into(),
@@ -256,6 +364,7 @@ mod tests {
                     center_y: 400,
                     enabled: false,
                     is_password: false,
+                    rect: (260, 380, 340, 420),
                 },
             ],
         });
@@ -266,5 +375,50 @@ mod tests {
         let compact = LAST_SNAPSHOT.lock().unwrap().as_ref().unwrap().compact_elements(10);
         assert!(compact.contains("e1 [Button] \"New tab\""), "{compact}");
         assert!(compact.contains("e2 [Button] \"Delete\" (disabled)"), "{compact}");
+    }
+
+    #[test]
+    fn rank_viewport_nodes_prioritizes_content_and_deduplicates_nested_cards() {
+        let mut raw = Vec::new();
+        for i in 0..40 {
+            raw.push(UiNode {
+                id: String::new(),
+                name: format!("Tab {i}"),
+                control_type: "TabItem".into(),
+                automation_id: String::new(),
+                center_x: i * 40 + 20,
+                center_y: 20,
+                enabled: true,
+                is_password: false,
+                rect: (i * 40, 0, i * 40 + 40, 40),
+            });
+        }
+        // Duplicate nested card (ListItem + Link at same rect)
+        raw.push(UiNode {
+            id: String::new(),
+            name: String::new(),
+            control_type: "ListItem".into(),
+            automation_id: "card1".into(),
+            center_x: 300,
+            center_y: 500,
+            enabled: true,
+            is_password: false,
+            rect: (180, 300, 420, 700),
+        });
+        raw.push(UiNode {
+            id: String::new(),
+            name: "First Short".into(),
+            control_type: "Link".into(),
+            automation_id: String::new(),
+            center_x: 302,
+            center_y: 502,
+            enabled: true,
+            is_password: false,
+            rect: (180, 300, 420, 700),
+        });
+        let ranked = rank_viewport_nodes(raw, 40, 20);
+        assert_eq!(ranked[0].id, "e1");
+        assert_eq!(ranked[0].name, "First Short");
+        assert_eq!(ranked.iter().filter(|n| n.center_y == 500 || n.center_y == 502).count(), 1);
     }
 }

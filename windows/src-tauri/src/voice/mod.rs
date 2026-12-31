@@ -1152,6 +1152,10 @@ pub fn run_tool(app: &AppHandle, name: &str, input: &Value) -> (String, bool) {
             let (out, _, acted) = crate::desktop_control::tool_inspect(app);
             (out, acted)
         }
+        "hover" => {
+            let (out, _, acted) = crate::desktop_control::tool_hover(app, input);
+            (out, acted)
+        }
         "click" => {
             let mut m = input.clone();
             if let Some(obj) = m.as_object_mut() {

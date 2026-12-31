@@ -183,9 +183,8 @@ pub fn capture_screen_png_bytes() -> Option<(u32, u32, Vec<u8>)> {
     }
 }
 
-/// Captures the virtual screen downscaled to at most `max_width` pixels wide and encodes as PNG
-/// so vision LLM requests stay fast and within payload limits without extra image dependencies.
-pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
+/// Captures the virtual desktop as raw top-down RGBA8 plus its `(left, top, width, height)` rect.
+pub fn capture_screen_rgba_with_rect() -> Option<((i32, i32, i32, i32), u32, u32, Vec<u8>)> {
     #[cfg(target_os = "windows")]
     {
         let (rx, ry, rw, rh) = win_impl::virtual_screen_rect();
@@ -193,9 +192,21 @@ pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<
             return None;
         }
         let rgba = win_impl::capture_rgba(rx, ry, rw, rh).ok()?;
-        let sw = rw as u32;
-        let sh = rh as u32;
-        let (dw, dh, out) = downscale_rgba_nearest(sw, sh, &rgba, max_width.max(320));
+        Some(((rx, ry, rw, rh), rw as u32, rh as u32, rgba))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+/// Captures the virtual screen downscaled to at most `max_width` pixels wide and encodes as PNG
+/// so vision LLM requests stay fast and within payload limits without extra image dependencies.
+pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<u8>)> {
+    #[cfg(target_os = "windows")]
+    {
+        let (_, sw, sh, rgba) = capture_screen_rgba_with_rect()?;
+        let (dw, dh, out) = downscale_rgba_box_average(sw, sh, &rgba, max_width.max(320));
         let png = encode_png_rgba(dw, dh, &out);
         Some((dw, dh, png))
     }
@@ -206,22 +217,22 @@ pub fn capture_screen_scaled_png_bytes(max_width: u32) -> Option<(u32, u32, Vec<
     }
 }
 
-/// Captures the virtual screen downscaled to at most `max_edge` pixels wide, encoded as
-/// JPEG (via Windows WIC, zero extra crates), and iteratively resized if base64 exceeds
-/// `max_b64_bytes` (e.g. 256 KB like DeskDive) for fast realtime Live WebSocket streaming.
-pub fn capture_screen_realtime_jpeg_base64(max_edge: u32, max_b64_bytes: usize) -> Option<(&'static str, String)> {
+/// Encodes an existing RGBA8 buffer downscaled to at most `max_edge` px wide as WIC JPEG
+/// (iteratively shrinking if base64 exceeds `max_b64_bytes`, PNG fallback).
+pub fn encode_rgba_realtime_jpeg_base64(
+    sw: u32,
+    sh: u32,
+    rgba: &[u8],
+    max_edge: u32,
+    max_b64_bytes: usize,
+) -> Option<(&'static str, String)> {
     #[cfg(target_os = "windows")]
     {
-        let (rx, ry, rw, rh) = win_impl::virtual_screen_rect();
-        if rw <= 1 || rh <= 1 {
+        if sw == 0 || sh == 0 || rgba.len() < (sw * sh * 4) as usize {
             return None;
         }
-        let rgba = win_impl::capture_rgba(rx, ry, rw, rh).ok()?;
-        let mut cur_w = rw as u32;
-        let mut cur_h = rh as u32;
-        let (nw, nh, mut buf) = downscale_rgba_nearest(cur_w, cur_h, &rgba, max_edge.max(320));
-        cur_w = nw;
-        cur_h = nh;
+        let (mut cur_w, mut cur_h, mut buf) =
+            downscale_rgba_box_average(sw, sh, rgba, max_edge.max(320));
         for _ in 0..4 {
             if let Ok(jpg) = encode_jpeg_rgba(cur_w, cur_h, &buf, 0.80) {
                 let b64_len = jpg.len().div_ceil(3) * 4;
@@ -229,7 +240,7 @@ pub fn capture_screen_realtime_jpeg_base64(max_edge: u32, max_b64_bytes: usize) 
                     return Some(("image/jpeg", crate::claude::base64_for(&jpg)));
                 }
                 let next_w = ((cur_w * 3) / 4).max(320);
-                let (nw2, nh2, buf2) = downscale_rgba_nearest(cur_w, cur_h, &buf, next_w);
+                let (nw2, nh2, buf2) = downscale_rgba_box_average(cur_w, cur_h, &buf, next_w);
                 cur_w = nw2;
                 cur_h = nh2;
                 buf = buf2;
@@ -239,6 +250,22 @@ pub fn capture_screen_realtime_jpeg_base64(max_edge: u32, max_b64_bytes: usize) 
         }
         let png = encode_png_rgba(cur_w, cur_h, &buf);
         Some(("image/png", crate::claude::base64_for(&png)))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sw, sh, rgba, max_edge, max_b64_bytes);
+        None
+    }
+}
+
+/// Captures the virtual screen downscaled to at most `max_edge` pixels wide, encoded as
+/// JPEG (via Windows WIC, zero extra crates), and iteratively resized if base64 exceeds
+/// `max_b64_bytes` (e.g. 256 KB like DeskDive) for fast realtime Live WebSocket streaming.
+pub fn capture_screen_realtime_jpeg_base64(max_edge: u32, max_b64_bytes: usize) -> Option<(&'static str, String)> {
+    #[cfg(target_os = "windows")]
+    {
+        let (_, sw, sh, rgba) = capture_screen_rgba_with_rect()?;
+        encode_rgba_realtime_jpeg_base64(sw, sh, &rgba, max_edge, max_b64_bytes)
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -352,25 +379,245 @@ pub fn encode_jpeg_rgba(width: u32, height: u32, rgba: &[u8], quality: f32) -> R
     }
 }
 
-pub fn downscale_rgba_nearest(sw: u32, sh: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
-    if sw <= max_width || sw == 0 || sh == 0 {
+/// Integer box/area-average RGBA downscaler — preserves thin taskbar icons and
+/// small UI text edges far better than nearest-neighbor sampling (zero extra crates).
+pub fn downscale_rgba_box_average(sw: u32, sh: u32, rgba: &[u8], max_width: u32) -> (u32, u32, Vec<u8>) {
+    if sw <= max_width || sw == 0 || sh == 0 || rgba.len() < (sw * sh * 4) as usize {
         return (sw, sh, rgba.to_vec());
     }
-    let dw = max_width;
+    let dw = max_width.max(1);
     let dh = ((sh as u64 * dw as u64) / sw as u64).max(1) as u32;
     let mut out = vec![0u8; (dw * dh * 4) as usize];
-    for y in 0..dh {
-        let sy = ((y as u64 * sh as u64) / dh as u64).min((sh - 1) as u64) as usize;
-        for x in 0..dw {
-            let sx = ((x as u64 * sw as u64) / dw as u64).min((sw - 1) as u64) as usize;
-            let src_idx = (sy * sw as usize + sx) * 4;
-            let dst_idx = (y as usize * dw as usize + x as usize) * 4;
-            if src_idx + 4 <= rgba.len() {
-                out[dst_idx..dst_idx + 4].copy_from_slice(&rgba[src_idx..src_idx + 4]);
+    for dy in 0..dh {
+        let sy0 = ((dy as u64 * sh as u64) / dh as u64) as u32;
+        let sy1 = (((dy as u64 + 1) * sh as u64) / dh as u64).max(sy0 as u64 + 1).min(sh as u64) as u32;
+        for dx in 0..dw {
+            let sx0 = ((dx as u64 * sw as u64) / dw as u64) as u32;
+            let sx1 = (((dx as u64 + 1) * sw as u64) / dw as u64).max(sx0 as u64 + 1).min(sw as u64) as u32;
+            let (mut r, mut g, mut b, mut a, mut n) = (0u64, 0u64, 0u64, 0u64, 0u64);
+            for sy in sy0..sy1 {
+                let row = sy as usize * sw as usize;
+                for sx in sx0..sx1 {
+                    let i = (row + sx as usize) * 4;
+                    r += rgba[i] as u64;
+                    g += rgba[i + 1] as u64;
+                    b += rgba[i + 2] as u64;
+                    a += rgba[i + 3] as u64;
+                    n += 1;
+                }
+            }
+            let di = (dy as usize * dw as usize + dx as usize) * 4;
+            if n > 0 {
+                out[di] = (r / n) as u8;
+                out[di + 1] = (g / n) as u8;
+                out[di + 2] = (b / n) as u8;
+                out[di + 3] = (a / n) as u8;
             }
         }
     }
     (dw, dh, out)
+}
+
+/// 16x16 luma perceptual frame digest for detecting in-tab SPA navigations (e.g. YouTube Shorts).
+pub fn perceptual_digest_16x16(rgba: &[u8], sw: u32, sh: u32) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    if sw == 0 || sh == 0 || rgba.len() < (sw * sh * 4) as usize {
+        return out;
+    }
+    for gy in 0..16u32 {
+        let sy0 = (gy * sh) / 16;
+        let sy1 = (((gy + 1) * sh) / 16).max(sy0 + 1).min(sh);
+        for gx in 0..16u32 {
+            let sx0 = (gx * sw) / 16;
+            let sx1 = (((gx + 1) * sw) / 16).max(sx0 + 1).min(sw);
+            let (mut sum, mut count) = (0u64, 0u64);
+            let step_y = ((sy1 - sy0) / 4).max(1);
+            let step_x = ((sx1 - sx0) / 4).max(1);
+            let mut sy = sy0;
+            while sy < sy1 {
+                let row = sy as usize * sw as usize;
+                let mut sx = sx0;
+                while sx < sx1 {
+                    let i = (row + sx as usize) * 4;
+                    let luma = (rgba[i] as u64 * 299 + rgba[i + 1] as u64 * 587 + rgba[i + 2] as u64 * 114) / 1000;
+                    sum += luma;
+                    count += 1;
+                    sx += step_x;
+                }
+                sy += step_y;
+            }
+            out[(gy * 16 + gx) as usize] = if count > 0 { (sum / count) as u8 } else { 0 };
+        }
+    }
+    out
+}
+
+/// Mean absolute luminance difference across two 16x16 perceptual digests (`0.0..=255.0`).
+pub fn frame_diff_score(a: &[u8; 256], b: &[u8; 256]) -> f32 {
+    let total: u32 = a.iter().zip(b.iter()).map(|(&x, &y)| x.abs_diff(y) as u32).sum();
+    total as f32 / 256.0
+}
+
+fn fill_px(rgba: &mut [u8], sw: u32, sh: u32, x: i32, y: i32, color: [u8; 4]) {
+    if x < 0 || y < 0 || x >= sw as i32 || y >= sh as i32 {
+        return;
+    }
+    let i = (y as usize * sw as usize + x as usize) * 4;
+    if i + 4 <= rgba.len() {
+        rgba[i..i + 4].copy_from_slice(&color);
+    }
+}
+
+fn draw_filled_rect(rgba: &mut [u8], sw: u32, sh: u32, x0: i32, y0: i32, x1: i32, y1: i32, color: [u8; 4]) {
+    let lx = x0.max(0);
+    let rx = x1.min(sw as i32);
+    let ty = y0.max(0);
+    let by = y1.min(sh as i32);
+    for y in ty..by {
+        for x in lx..rx {
+            fill_px(rgba, sw, sh, x, y, color);
+        }
+    }
+}
+
+fn draw_rect_border(rgba: &mut [u8], sw: u32, sh: u32, x0: i32, y0: i32, x1: i32, y1: i32, thick: i32, color: [u8; 4]) {
+    let t = thick.max(1);
+    draw_filled_rect(rgba, sw, sh, x0, y0, x1, y0 + t, color);
+    draw_filled_rect(rgba, sw, sh, x0, y1 - t, x1, y1, color);
+    draw_filled_rect(rgba, sw, sh, x0, y0, x0 + t, y1, color);
+    draw_filled_rect(rgba, sw, sh, x1 - t, y0, x1, y1, color);
+}
+
+// Compact 3x5 bitmap digits '0'..'9'.
+const DIGITS_3X5: [[u8; 5]; 10] = [
+    [0b111, 0b101, 0b101, 0b101, 0b111], // 0
+    [0b010, 0b110, 0b010, 0b010, 0b111], // 1
+    [0b111, 0b001, 0b111, 0b100, 0b111], // 2
+    [0b111, 0b001, 0b111, 0b001, 0b111], // 3
+    [0b101, 0b101, 0b111, 0b001, 0b001], // 4
+    [0b111, 0b100, 0b111, 0b001, 0b111], // 5
+    [0b111, 0b100, 0b111, 0b101, 0b111], // 6
+    [0b111, 0b001, 0b010, 0b010, 0b010], // 7
+    [0b111, 0b101, 0b111, 0b101, 0b111], // 8
+    [0b111, 0b101, 0b111, 0b001, 0b111], // 9
+];
+
+fn draw_digits_badge(rgba: &mut [u8], sw: u32, sh: u32, x: i32, y: i32, num: u32, scale: i32, bg: [u8; 4]) {
+    let text = num.to_string();
+    let s = scale.max(1);
+    let glyph_w = 3 * s;
+    let gap = s;
+    let pad = s;
+    let total_w = text.len() as i32 * glyph_w + (text.len().saturating_sub(1)) as i32 * gap + pad * 2;
+    let total_h = 5 * s + pad * 2;
+    let bx = x.clamp(0, (sw as i32 - total_w).max(0));
+    let by = y.clamp(0, (sh as i32 - total_h).max(0));
+    draw_filled_rect(rgba, sw, sh, bx, by, bx + total_w, by + total_h, bg);
+    let white = [255, 255, 255, 255];
+    for (idx, b) in text.bytes().enumerate() {
+        let d = (b.saturating_sub(b'0') as usize).min(9);
+        let ox = bx + pad + idx as i32 * (glyph_w + gap);
+        let oy = by + pad;
+        for (row_i, &bits) in DIGITS_3X5[d].iter().enumerate() {
+            for col_i in 0..3 {
+                if (bits & (1 << (2 - col_i))) != 0 {
+                    draw_filled_rect(
+                        rgba,
+                        sw,
+                        sh,
+                        ox + col_i * s,
+                        oy + row_i as i32 * s,
+                        ox + (col_i + 1) * s,
+                        oy + (row_i as i32 + 1) * s,
+                        white,
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Paints numbered Set-of-Marks boxes `(index, left, top, right, bottom)` onto an RGBA buffer
+/// so vision models can read `eN` directly off screen without guessing pixel coordinates.
+pub fn overlay_som_marks(
+    rgba: &mut [u8],
+    sw: u32,
+    sh: u32,
+    marks: &[(u32, i32, i32, i32, i32)],
+    screen_rect: (i32, i32, i32, i32),
+) {
+    const PALETTE: [[u8; 4]; 6] = [
+        [220, 38, 38, 255],   // red
+        [22, 163, 74, 255],   // green
+        [37, 99, 235, 255],   // blue
+        [234, 88, 12, 255],   // orange
+        [192, 38, 211, 255],  // magenta
+        [8, 145, 178, 255],   // cyan
+    ];
+    let (vx, vy, _, _) = screen_rect;
+    let scale = (sw as i32 / 640).clamp(2, 4);
+    let thick = (sw as i32 / 960).clamp(2, 3);
+    for &(num, l, t, r, b) in marks {
+        let x0 = l - vx;
+        let y0 = t - vy;
+        let x1 = r - vx;
+        let y1 = b - vy;
+        if x1 <= x0 + 2 || y1 <= y0 + 2 {
+            continue;
+        }
+        let color = PALETTE[(num as usize) % PALETTE.len()];
+        draw_rect_border(rgba, sw, sh, x0, y0, x1, y1, thick, color);
+        draw_digits_badge(rgba, sw, sh, x0, y0, num, scale, color);
+    }
+}
+
+/// Paints subtle `0.1`..`0.9` ruler ticks along the top and left edges for fallback coordinate precision.
+pub fn overlay_edge_grid(rgba: &mut [u8], sw: u32, sh: u32) {
+    let scale = (sw as i32 / 800).clamp(1, 2);
+    let dark = [15, 23, 42, 255];
+    for i in 1..10u32 {
+        let tx = ((sw as u64 * i as u64) / 10) as i32;
+        draw_filled_rect(rgba, sw, sh, tx - 1, 0, tx + 2, 12 * scale, dark);
+        draw_digits_badge(rgba, sw, sh, tx + 3, 2, i, scale, dark);
+        let ty = ((sh as u64 * i as u64) / 10) as i32;
+        draw_filled_rect(rgba, sw, sh, 0, ty - 1, 12 * scale, ty + 2, dark);
+        draw_digits_badge(rgba, sw, sh, 2, ty + 3, i, scale, dark);
+    }
+}
+
+/// Returns a cropped RGBA region centered around `(cx, cy)` with a bright crosshair reticle.
+pub fn crop_with_reticle(
+    rgba: &[u8],
+    sw: u32,
+    sh: u32,
+    cx: i32,
+    cy: i32,
+    crop_w: u32,
+    crop_h: u32,
+) -> (u32, u32, Vec<u8>) {
+    let cw = crop_w.min(sw).max(16);
+    let ch = crop_h.min(sh).max(16);
+    let ox = (cx - (cw as i32) / 2).clamp(0, (sw as i32 - cw as i32).max(0));
+    let oy = (cy - (ch as i32) / 2).clamp(0, (sh as i32 - ch as i32).max(0));
+    let mut out = vec![0u8; (cw * ch * 4) as usize];
+    for y in 0..ch {
+        let sy = (oy + y as i32) as usize;
+        let src_start = (sy * sw as usize + ox as usize) * 4;
+        let dst_start = (y as usize * cw as usize) * 4;
+        let len = (cw as usize) * 4;
+        if src_start + len <= rgba.len() {
+            out[dst_start..dst_start + len].copy_from_slice(&rgba[src_start..src_start + len]);
+        }
+    }
+    let rx = cx - ox;
+    let ry = cy - oy;
+    let red = [239, 68, 68, 255];
+    draw_rect_border(&mut out, cw, ch, rx - 14, ry - 14, rx + 14, ry + 14, 2, red);
+    draw_filled_rect(&mut out, cw, ch, rx - 22, ry - 1, rx - 6, ry + 2, red);
+    draw_filled_rect(&mut out, cw, ch, rx + 6, ry - 1, rx + 22, ry + 2, red);
+    draw_filled_rect(&mut out, cw, ch, rx - 1, ry - 22, rx + 2, ry - 6, red);
+    draw_filled_rect(&mut out, cw, ch, rx - 1, ry + 6, rx + 2, ry + 22, red);
+    (cw, ch, out)
 }
 
 fn take_capture(
@@ -893,5 +1140,29 @@ mod tests {
         let (w, h, decoded) = decode_simple_png_or_err(&png).unwrap();
         assert_eq!((w, h), (2, 2));
         assert_eq!(decoded, rgba);
+    }
+
+    #[test]
+    fn box_average_som_reticle_and_frame_diff_work_cleanly() {
+        let mut rgba = vec![128u8; 640 * 400 * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        let d1 = perceptual_digest_16x16(&rgba, 640, 400);
+        let (dw, dh, small) = downscale_rgba_box_average(640, 400, &rgba, 320);
+        assert_eq!((dw, dh), (320, 200));
+        assert_eq!(small.len(), 320 * 200 * 4);
+
+        let before = rgba.clone();
+        overlay_som_marks(&mut rgba, 640, 400, &[(1, 40, 50, 200, 140), (42, 620, 380, 660, 420)], (0, 0, 640, 400));
+        overlay_edge_grid(&mut rgba, 640, 400);
+        assert_ne!(rgba, before);
+        let d2 = perceptual_digest_16x16(&rgba, 640, 400);
+        assert!(frame_diff_score(&d1, &d1) == 0.0);
+        assert!(frame_diff_score(&d1, &d2) > 0.1);
+
+        let (cw, ch, crop) = crop_with_reticle(&before, 640, 400, 100, 100, 160, 120);
+        assert_eq!((cw, ch), (160, 120));
+        assert_eq!(crop.len(), 160 * 120 * 4);
     }
 }

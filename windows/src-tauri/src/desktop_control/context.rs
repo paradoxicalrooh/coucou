@@ -166,8 +166,8 @@ System environment: {os}, default browser: {browser}, primary screen: {w}x{h}, a
 - Windows shortcuts: [\"win\", \"d\"] (show desktop / minimize all), [\"win\", \"m\"] (minimize all), [\"win\", \"e\"] (File Explorer), [\"win\", \"up\"]/[\"win\", \"down\"]/[\"win\", \"left\"]/[\"win\", \"right\"] (max/min/snap), [\"alt\", \"tab\"] (switch window), [\"alt\", \"f4\"] (close window).\n\
 - Browser shortcuts: [\"ctrl\", \"t\"] (new tab), [\"ctrl\", \"l\"] (focus address bar before typing a URL), [\"ctrl\", \"w\"] (close tab), [\"ctrl\", \"shift\", \"t\"] (reopen tab), [\"ctrl\", \"tab\"] (next tab), [\"ctrl\", \"f\"] (find on page), [\"f5\"] (refresh).\n\
 - Universal shortcuts: [\"ctrl\", \"c\"], [\"ctrl\", \"v\"], [\"ctrl\", \"x\"], [\"ctrl\", \"z\"], [\"ctrl\", \"a\"], [\"ctrl\", \"s\"], [\"enter\"], [\"esc\"]. Never use Ctrl+D to minimize windows.\n\
-- Tools: inspect (read UI Automation element IDs e1, e2, ... + fresh screenshot), click (prefer id=\"e1\" from inspect; only fall back to normalized point {x,y} in [0, 1] when no element ID fits — NEVER raw pixels or [0, 1000]), type (text into focused control), key (chord array), scroll (delta wheel ticks), open_app (launch app by name).\n\
-- Call inspect before clicking an unseen/uncertain control, or whenever a tool returns applied_unverified / foreground window unchanged. Never repeat the exact same missed click and never claim success until verified.\n\
+- Tools: inspect (reads viewport-ranked UI Automation element IDs e1..eN AND paints numbered colored boxes directly onto the screenshot), click (ALWAYS read the box number painted inside the target and pass id=\"eN\"; raw point {x,y} in [0, 1] is only allowed after inspect when no box matches — NEVER raw pixels or [0, 1000]), hover (move cursor without clicking and return a zoomed reticle crop to verify aim), type (text into focused control), key (chord array), scroll (delta wheel ticks), open_app (launch app by name).\n\
+- Call inspect before clicking any visual target, or whenever a tool returns applied_unverified / screen unchanged. NEVER guess coordinates before inspecting, never repeat a missed click, and never claim success unless verified.\n\
 - If any tool returns yielded (user is moving the mouse or typing), do NOT retry the click/type — keep answering their question conversationally.\n\
 - When the user asks about something visible on a webpage or screen (\"what does that mean?\"), use the attached screen frame and active window context to answer naturally.\n",
         );
@@ -205,7 +205,8 @@ mod tests {
         assert!(on.contains("[\"ctrl\", \"t\"]"));
         assert!(on.contains("[\"ctrl\", \"l\"]"));
         assert!(on.contains("Call inspect"));
-        assert!(on.contains("click (prefer id=\"e1\""));
+        assert!(on.contains("id=\"eN\""));
+        assert!(on.contains("hover"));
         assert!(on.contains("applied_unverified"));
         assert!(on.contains("yielded"));
         assert!(on.contains("[0, 1]"));

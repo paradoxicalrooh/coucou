@@ -24,9 +24,14 @@ use super::audio;
 use super::SAMPLE_RATE;
 
 const EMBEDDING_FILE: &str = "embedding.onnx";
-const EMBEDDING_URL: &str = "https://huggingface.co/csukuangfj/speaker-embedding-models/resolve/0743f301363dec56491a490f6d6cbc9d67f9a3bf/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx";
-const EMBEDDING_SIZE: u64 = 28_281_164;
-const EMBEDDING_SHA256: &str = "aa3cfc16963a10586a9393f5035d6d6b5b7e98d358b347f80c2a30bf4f00ceba2";
+
+fn embedding_spec() -> &'static super::ModelFile {
+    super::DIARIZER
+        .files
+        .iter()
+        .find(|f| f.name == EMBEDDING_FILE)
+        .expect("embedding.onnx pinned in speech::DIARIZER")
+}
 
 pub const SAMPLES_NEEDED: usize = 3;
 
@@ -109,7 +114,7 @@ pub fn embedding_path() -> PathBuf {
 
 pub fn model_present() -> bool {
     std::fs::metadata(embedding_path())
-        .map(|m| m.len() == EMBEDDING_SIZE)
+        .map(|m| m.len() == embedding_spec().size)
         .unwrap_or(false)
 }
 
@@ -303,20 +308,21 @@ fn record_mic_seconds(mic_name: &str, secs: f32) -> Result<Vec<f32>, String> {
 // ── Model downloader (reuses exact pinned CAM++ SHA-256) ──────────────────────
 
 async fn download_embedding_impl(app: &AppHandle) -> Result<(), String> {
+    let spec = embedding_spec();
     let dir = super::DIARIZER.dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let dest = dir.join(EMBEDDING_FILE);
-    if std::fs::metadata(&dest).map(|m| m.len() == EMBEDDING_SIZE).unwrap_or(false) {
+    let dest = dir.join(spec.name);
+    if std::fs::metadata(&dest).map(|m| m.len() == spec.size).unwrap_or(false) {
         return Ok(());
     }
-    let part = dir.join(format!("{EMBEDDING_FILE}.part"));
+    let part = dir.join(format!("{}.part", spec.name));
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
         .read_timeout(Duration::from_secs(60))
         .user_agent(concat!("Coucou/", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
-    let mut resp = client.get(EMBEDDING_URL).send().await.map_err(|e| e.to_string())?;
+    let mut resp = client.get(spec.url).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         return Err(format!("HTTP {}", resp.status().as_u16()));
     }
@@ -328,19 +334,19 @@ async fn download_embedding_impl(app: &AppHandle) -> Result<(), String> {
         out.write_all(&chunk).map_err(|e| e.to_string())?;
         hash.update(&chunk);
         got += chunk.len() as u64;
-        if got > EMBEDDING_SIZE {
+        if got > spec.size {
             break;
         }
         if last_emit.elapsed() > Duration::from_millis(200) {
             last_emit = Instant::now();
-            *dl_progress_slot().lock().unwrap() = got as f64 / EMBEDDING_SIZE as f64;
+            *dl_progress_slot().lock().unwrap() = got as f64 / spec.size as f64;
             let _ = app.emit("voice-id-status", build_status(app));
         }
     }
     out.flush().map_err(|e| e.to_string())?;
     drop(out);
     let hex: String = hash.finish().as_ref().iter().map(|b| format!("{b:02x}")).collect();
-    if got != EMBEDDING_SIZE || hex != EMBEDDING_SHA256 {
+    if got != spec.size || hex != spec.sha256 {
         let _ = std::fs::remove_file(&part);
         return Err("Downloaded Voice ID model failed checksum verification.".into());
     }
@@ -616,5 +622,14 @@ mod tests {
         assert!(cosine_similarity(&[1.0, 0.0], &[0.0, 1.0]).abs() < 1e-5);
         assert!(cosine_similarity(&[1.0], &[1.0, 0.0]).abs() < 1e-5);
         assert!(average_embeddings(&[vec![1.0], vec![1.0, 2.0]]).is_none());
+    }
+
+    #[test]
+    fn embedding_spec_uses_valid_sha256_from_diarizer() {
+        let spec = embedding_spec();
+        assert_eq!(spec.name, "embedding.onnx");
+        assert_eq!(spec.size, 28_281_164);
+        assert_eq!(spec.sha256.len(), 64, "SHA-256 hex digest must be 64 chars");
+        assert!(spec.sha256.bytes().all(|b| b.is_ascii_hexdigit()));
     }
 }

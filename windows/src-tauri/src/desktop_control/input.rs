@@ -15,8 +15,8 @@ pub fn click_at(x: i32, y: i32, kind: &str) -> Result<(), String> {
 
         let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
         let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(1);
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(1);
+        let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } - 1).max(1);
+        let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } - 1).max(1);
 
         let nx = (((x - vx) as i64 * 65535) / vw as i64).clamp(0, 65535) as i32;
         let ny = (((y - vy) as i64 * 65535) / vh as i64).clamp(0, 65535) as i32;
@@ -35,6 +35,7 @@ pub fn click_at(x: i32, y: i32, kind: &str) -> Result<(), String> {
             },
         };
 
+        flash_click_ripple(x, y);
         let mut inputs = vec![make_mouse(MOUSEEVENTF_MOVE)];
         match kind {
             "right_click" => {
@@ -64,6 +65,139 @@ pub fn click_at(x: i32, y: i32, kind: &str) -> Result<(), String> {
         let _ = (x, y, kind);
         Err("Desktop input requires Windows.".into())
     }
+}
+
+/// Moves the mouse cursor to `(x, y)` without clicking (for `hover` visual verification).
+pub fn move_mouse(x: i32, y: i32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+        let vw = (unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) } - 1).max(1);
+        let vh = (unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) } - 1).max(1);
+        let nx = (((x - vx) as i64 * 65535) / vw as i64).clamp(0, 65535) as i32;
+        let ny = (((y - vy) as i64 * 65535) / vh as i64).clamp(0, 65535) as i32;
+        let input = [INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: nx,
+                    dy: ny,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }];
+        flash_click_ripple(x, y);
+        super::guard::note_agent_cursor(x, y);
+        let sent = unsafe { SendInput(&input, std::mem::size_of::<INPUT>() as i32) };
+        if sent == 0 {
+            return Err("SendInput move rejected by Windows security boundary.".into());
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        Err("Desktop move requires Windows.".into())
+    }
+}
+
+/// Flashes a tiny non-activating, click-through ring at `(x, y)` for 450 ms so the user
+/// immediately sees where Coucou aimed/clicked without stealing focus.
+#[cfg(windows)]
+pub fn flash_click_ripple(x: i32, y: i32) {
+    std::thread::spawn(move || {
+        use windows::core::w;
+        use windows::Win32::Foundation::{COLORREF, HINSTANCE, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::Graphics::Gdi::{
+            BeginPaint, CreatePen, CreateSolidBrush, DeleteObject, Ellipse, EndPaint, FillRect,
+            GetStockObject, SelectObject, HOLLOW_BRUSH, PAINTSTRUCT, PS_SOLID,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, PeekMessageW,
+            RegisterClassW, SetLayeredWindowAttributes, ShowWindow, TranslateMessage,
+            LWA_COLORKEY, MSG, PM_REMOVE, SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSW,
+            WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT,
+            WS_POPUP,
+        };
+
+        const SIZE: i32 = 44;
+        const KEY: u32 = 0x00FF_00FF; // magenta chroma-key
+
+        unsafe extern "system" fn wnd_proc(
+            hwnd: windows::Win32::Foundation::HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let mut ps = PAINTSTRUCT::default();
+                let hdc = BeginPaint(hwnd, &mut ps);
+                let bg = CreateSolidBrush(COLORREF(KEY));
+                FillRect(hdc, &ps.rcPaint, bg);
+                let _ = DeleteObject(bg.into());
+                let pen = CreatePen(PS_SOLID, 4, COLORREF(0x0026_26DC)); // crisp red ring (BGR)
+                let old_pen = SelectObject(hdc, pen.into());
+                let old_brush = SelectObject(hdc, GetStockObject(HOLLOW_BRUSH));
+                let _ = Ellipse(hdc, 4, 4, SIZE - 4, SIZE - 4);
+                SelectObject(hdc, old_brush);
+                SelectObject(hdc, old_pen);
+                let _ = DeleteObject(pen.into());
+                let _ = EndPaint(hwnd, &ps);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        unsafe {
+            let class_name = w!("CoucouClickRipple");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(wnd_proc),
+                lpszClassName: class_name,
+                ..Default::default()
+            };
+            let _ = RegisterClassW(&wc);
+            let Ok(hwnd) = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+                class_name,
+                w!(""),
+                WS_POPUP,
+                x - SIZE / 2,
+                y - SIZE / 2,
+                SIZE,
+                SIZE,
+                None,
+                None,
+                Some(HINSTANCE::default()),
+                None,
+            ) else {
+                return;
+            };
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(KEY), 255, LWA_COLORKEY);
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let start = std::time::Instant::now();
+            let mut msg = MSG::default();
+            while start.elapsed() < std::time::Duration::from_millis(450) {
+                while PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            let _ = DestroyWindow(hwnd);
+        }
+    });
 }
 
 pub fn scroll_at(delta: i32) -> Result<(), String> {
